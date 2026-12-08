@@ -976,6 +976,28 @@ class TestRMTSBackend(unittest.TestCase):
                     (),
                 )
 
+    def test_backend_input_validation(self):
+        with self.assertRaises(ValueError):
+            compute_knot_vector_uniform(0, 5)
+        with self.assertRaises(ValueError):
+            compute_knot_vector_uniform(16, 15)
+        with self.assertRaises(ValueError):
+            compute_knot_vector_uniform(True, 5)
+        with self.assertRaises(ValueError):
+            compute_quadrature_points([0, 2], [0.0, 0.0], [1.0, 1.0])
+        with self.assertRaises(ValueError):
+            compute_quadrature_points([-1, 2], [0.0, 0.0], [1.0, 1.0])
+        with self.assertRaises(ValueError):
+            compute_quadrature_points([2], [0.0, 0.0], [1.0, 1.0])
+        with self.assertRaises(ValueError):
+            PureRMTB(2, [0.0, 0.0], [1.0, 1.0], [0, 3], [5, 5])
+        with self.assertRaises(ValueError):
+            PureRMTB(2, [0.0, 0.0], [1.0, 1.0], [16, 3], [15, 5])
+        with self.assertRaises(ValueError):
+            PureRMTC(2, [0.0, 0.0], [1.0, 1.0], [0, 2], [4, 4])
+        with self.assertRaises(ValueError):
+            PureRMTC(2, [0.0, 0.0], [1.0, 1.0], [2, 2], [0, 4])
+
 
 if __name__ == "__main__":
     unittest.main()

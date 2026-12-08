@@ -630,6 +630,88 @@ class TestRMTS(SMTestCase):
             atol=1e-10,
         )
 
+    def test_bspline_and_hermite_discretization_validation(self):
+        # Regression tests for SMTorg/smt#579 and related discretization bounds
+        rng = np.random.default_rng(0)
+        x = rng.uniform(-1, 1, (10, 2))
+        y = np.sin(np.pi * x[:, 0]) * np.sin(np.pi * x[:, 1])
+        xlimits = np.array([[-1.0, 1.0], [-1.0, 1.0]])
+
+        invalid_bspline = [
+            (dict(order=16), "num_ctrl_pts >= order"),
+            (dict(order=17), "num_ctrl_pts >= order"),
+            (dict(order=[3, 16]), "num_ctrl_pts >= order"),
+            (dict(order=0), "order >= 1"),
+            (dict(order=-1), "order >= 1"),
+            (dict(order=[3, 4, 5]), "length nx=2"),
+            (dict(order=[16]), "length nx=2"),
+            (dict(num_ctrl_pts=[10]), "length nx=2"),
+            (dict(order=True), "boolean"),
+            (dict(order=[True, 3]), "boolean"),
+            (dict(order=[3.5, 4.0]), "integers"),
+            (dict(smoothness=-1.0), "smoothness must be >= 0"),
+            (dict(smoothness=[1.0, np.nan]), "finite"),
+        ]
+        for kw, pattern in invalid_bspline:
+            with self.subTest(spline="B-Spline", kw=kw):
+                sm = RMTS(
+                    spline_type="B-Spline",
+                    xlimits=xlimits,
+                    print_global=False,
+                    **kw,
+                )
+                sm.set_training_values(x, y)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    sm.train()
+
+        # Boundary case num_ctrl_pts == order and NumPy integer scalars succeed
+        for kw in (
+            dict(order=16, num_ctrl_pts=16),
+            dict(order=np.int64(4), num_ctrl_pts=np.int64(8)),
+        ):
+            with self.subTest(spline="B-Spline-valid", kw=kw):
+                sm = RMTS(
+                    spline_type="B-Spline",
+                    xlimits=xlimits,
+                    print_global=False,
+                    **kw,
+                )
+                sm.set_training_values(x, y)
+                sm.train()
+                yp = sm.predict_values(x)
+                self.assertEqual(yp.shape, (10, 1))
+                self.assertTrue(np.all(np.isfinite(yp)))
+
+        invalid_hermite = [
+            (dict(num_elements=0), "num_elements >= 1"),
+            (dict(num_elements=-1), "num_elements >= 1"),
+            (dict(num_elements=[2, 0]), "num_elements >= 1"),
+            (dict(num_elements=[2, 3, 4]), "length nx=2"),
+            (dict(num_elements=True), "boolean"),
+            (dict(smoothness=-0.5), "smoothness must be >= 0"),
+        ]
+        for kw, pattern in invalid_hermite:
+            with self.subTest(spline="Cubic_Hermite_Spline", kw=kw):
+                sm = RMTS(
+                    spline_type="Cubic_Hermite_Spline",
+                    xlimits=xlimits,
+                    print_global=False,
+                    **kw,
+                )
+                sm.set_training_values(x, y)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    sm.train()
+
+        sm_h = RMTS(
+            spline_type="Cubic_Hermite_Spline",
+            xlimits=xlimits,
+            num_elements=np.int64(3),
+            print_global=False,
+        )
+        sm_h.set_training_values(x, y)
+        sm_h.train()
+        self.assertEqual(sm_h.predict_values(x).shape, (10, 1))
+
 
 if __name__ == "__main__":
     unittest.main()
