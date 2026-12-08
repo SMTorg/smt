@@ -119,8 +119,16 @@ def compute_knot_vector_uniform(order, ncp):
     np.ndarray
         1D float64 knot vector of length ``order + ncp``.
     """
-    i = np.arange(order + ncp, dtype=np.float64)
-    return (i - (order - 1)) / float(ncp - order + 1)
+    order_i = int(order)
+    ncp_i = int(ncp)
+    if isinstance(order, (bool, np.bool_)) or order_i != order or order_i < 1:
+        raise ValueError(f"B-spline order must be an integer >= 1, got {order!r}.")
+    if isinstance(ncp, (bool, np.bool_)) or ncp_i != ncp or ncp_i < order_i:
+        raise ValueError(
+            f"B-spline requires integer ncp >= order, got ncp={ncp!r} and order={order!r}."
+        )
+    i = np.arange(order_i + ncp_i, dtype=np.float64)
+    return (i - (order_i - 1)) / float(ncp_i - order_i + 1)
 
 
 def compute_ext_dist(x, lower, upper, nterm=1, _backend=None):
@@ -187,6 +195,12 @@ def compute_quadrature_points(nelem_list, lower, upper):
     lower_arr = np.asarray(lower, dtype=np.float64)
     upper_arr = np.asarray(upper, dtype=np.float64)
     nx = nelem_arr.shape[0]
+    if lower_arr.shape[0] != nx or upper_arr.shape[0] != nx:
+        raise ValueError("nelem_list, lower, and upper must have the same length.")
+    if np.any(nelem_arr < 1):
+        raise ValueError(
+            f"nelem_list must contain values >= 1 in every dimension, got {nelem_arr.tolist()}."
+        )
     coords_1d = []
     for ix in range(nx):
         m = int(nelem_arr[ix])
@@ -967,6 +981,17 @@ class PureRMTB:
         ):
             raise ValueError("All RMTB setup arrays must have length nx.")
 
+        if np.any(self.order_list < 1):
+            raise ValueError(
+                "RMTB requires order >= 1 in every dimension, "
+                f"got order_list={self.order_list.tolist()}."
+            )
+        if np.any(self.ncp_list < self.order_list):
+            raise ValueError(
+                "RMTB requires num_ctrl_pts >= order in every dimension, "
+                f"got ncp_list={self.ncp_list.tolist()} and order_list={self.order_list.tolist()}."
+            )
+
         self.nnz_row = int(np.prod(self.order_list))
         self.max_order = int(np.max(self.order_list)) if self.nx > 0 else 0
 
@@ -1315,6 +1340,17 @@ class PureRMTC:
             or self.nterm_list.shape[0] != self.nx
         ):
             raise ValueError("All RMTC setup arrays must have length nx.")
+
+        if np.any(self.nelem_list < 1):
+            raise ValueError(
+                "RMTC requires num_elements >= 1 in every dimension, "
+                f"got nelem_list={self.nelem_list.tolist()}."
+            )
+        if np.any(self.nterm_list < 1):
+            raise ValueError(
+                "RMTC requires nterm >= 1 in every dimension, "
+                f"got nterm_list={self.nterm_list.tolist()}."
+            )
 
         self.nelem = int(np.prod(self.nelem_list))
         self.nterm = int(np.prod(self.nterm_list))
