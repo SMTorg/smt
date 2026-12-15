@@ -193,6 +193,18 @@ class TestKernelCompositionAndANOVA(SMTestCase):
         with self.assertRaises(ValueError):
             NormalizedKernel(_Constant(-1.0))(self.D1_with_zero)
 
+        # Cache invalidation when updating k.theta OR mutating k.corr.theta directly
+        k_cached = NormalizedKernel(
+            Constant([1.0]) * Matern32([0.6]) + Constant([3.0]) * Matern52([1.2])
+        )
+        r_before = k_cached(self.D1_with_zero).copy()
+        # Direct inner mutation must invalidate the corr(0) cache
+        k_cached.corr.theta = np.array([4.0, 0.6, 1.0, 1.2])
+        r_after = k_cached(self.D1_with_zero)
+        self.assertAlmostEqual(float(r_after[0, 0]), 1.0, places=12)
+        self.assertGreater(float(np.max(np.abs(r_after - r_before))), 1e-3)
+        self._assert_grad_and_hess(k_cached, self.D1_with_zero)
+
     def test_weighted_sum_identifiability_bounds_and_derivatives(self):
         dx1 = np.array([[-1.2], [-0.5], [0.0], [0.4], [1.5]])
 
@@ -228,6 +240,23 @@ class TestKernelCompositionAndANOVA(SMTestCase):
         # Exact analytic gradient, Hessian (incl. d = 0), and signed spatial derivatives
         self._assert_grad_and_hess(ws, self.D1_with_zero)
         self._assert_spatial_derivs(ws, dx1)
+
+        # Unwrapped additive / nested operator (and DimKernel(Sum)) branches are auto-normalized
+        ws_auto = WeightedSum(
+            [
+                Matern32([0.6]) + Matern52([1.1]),
+                (Matern32([0.5]) + Matern52([0.9]))
+                * (Matern32([0.8]) + Matern52([1.2])),
+                DimKernel(Matern32([0.7]) + Matern52([1.3]), 0),
+            ],
+            weights=[1.5, 2.5, 1.0],
+        )
+        R_auto = ws_auto(self.D1).reshape(10, 10)
+        np.testing.assert_allclose(np.diag(R_auto), 1.0, atol=1e-12)
+        self.assertGreaterEqual(float(R_auto.min()), -1.0 - 1e-12)
+        self.assertLessEqual(float(R_auto.max()), 1.0 + 1e-12)
+        self._assert_grad_and_hess(ws_auto, self.D1_with_zero)
+        self._assert_spatial_derivs(ws_auto, dx1)
 
     def test_dim_kernel_and_anova_correlation_bounds_and_derivatives(self):
         dx3 = np.array(

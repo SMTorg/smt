@@ -660,6 +660,17 @@ class Product(Operator):
         return self.corr1(d) * self.corr2(d)
 
 
+def _needs_normalization(corr):
+    """Return True if a kernel expression may have corr(0) != 1."""
+    if isinstance(corr, (Sum, Constant, _Constant)):
+        return True
+    if isinstance(corr, Product):
+        return _needs_normalization(corr.corr1) or _needs_normalization(corr.corr2)
+    if isinstance(corr, DimKernel):
+        return _needs_normalization(corr.base_kernel)
+    return False
+
+
 class NormalizedKernel(Kernel):
     """Renormalize any composite positive-at-zero kernel to a valid correlation kernel in [-1, 1].
 
@@ -667,6 +678,8 @@ class NormalizedKernel(Kernel):
     for arbitrary additive/multiplicative compositions such as ``(k1 + k2) * (k3 + k4)``
     or ``Constant(w1) * k1 * k2 + Constant(w2) * k1 + Constant(w3) * k3``, with exact
     quotient-rule gradients, Hessians, and spatial derivatives.
+
+    Values of ``corr(0)`` and its derivatives are cached while ``corr.theta`` is unchanged.
     """
 
     def __init__(self, corr):
@@ -676,6 +689,9 @@ class NormalizedKernel(Kernel):
             )
         self.corr = corr
         self.nbaddition = 0
+        self._cached_theta = None
+        self._cached_zero_dims = None
+        self._zero_cache = {}
 
     def __eq__(self, k):
         return type(self) is type(k) and self.corr == k.corr
@@ -687,18 +703,41 @@ class NormalizedKernel(Kernel):
     @theta.setter
     def theta(self, theta):
         self.corr.theta = np.asarray(theta, dtype=float).ravel()
+        self._cached_theta = None
+        self._zero_cache = {}
+
+    def _get_zero_val(self, n_dims, grad_ind=None, hess_ind=None):
+        cur_theta = np.asarray(self.corr.theta, dtype=float).ravel()
+        if (
+            self._cached_theta is None
+            or self._cached_zero_dims != n_dims
+            or not np.array_equal(self._cached_theta, cur_theta)
+        ):
+            self._cached_theta = cur_theta.copy()
+            self._cached_zero_dims = n_dims
+            self._zero_cache = {}
+        key = (grad_ind, hess_ind)
+        if key not in self._zero_cache:
+            zero = np.zeros((1, n_dims), dtype=float)
+            self._zero_cache[key] = float(
+                np.asarray(
+                    self.corr(zero, grad_ind=grad_ind, hess_ind=hess_ind),
+                    dtype=float,
+                ).ravel()[0]
+            )
+        return self._zero_cache[key]
 
     def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
         d = np.atleast_2d(d)
-        zero = np.zeros((1, d.shape[1]), dtype=float)
-        z = float(np.asarray(self.corr(zero), dtype=float).ravel()[0])
+        n_dims = d.shape[1]
+        z = self._get_zero_val(n_dims)
         if z <= 0.0:
             raise ValueError(
                 f"NormalizedKernel requires corr(0) > 0 for correlation scaling, got {z}."
             )
 
         if grad_ind is not None:
-            zi = float(np.asarray(self.corr(zero, grad_ind), dtype=float).ravel()[0])
+            zi = self._get_zero_val(n_dims, grad_ind=grad_ind)
             if hess_ind is None:
                 fi = np.asarray(self.corr(d, grad_ind), dtype=float).reshape(-1, 1)
                 if zi == 0.0:
@@ -706,10 +745,8 @@ class NormalizedKernel(Kernel):
                 r = np.asarray(self.corr(d), dtype=float).reshape(-1, 1) / z
                 return (fi - r * zi) / z
 
-            zj = float(np.asarray(self.corr(zero, hess_ind), dtype=float).ravel()[0])
-            zij = float(
-                np.asarray(self.corr(zero, grad_ind, hess_ind), dtype=float).ravel()[0]
-            )
+            zj = self._get_zero_val(n_dims, grad_ind=hess_ind)
+            zij = self._get_zero_val(n_dims, grad_ind=grad_ind, hess_ind=hess_ind)
             fij = np.asarray(self.corr(d, grad_ind, hess_ind), dtype=float).reshape(
                 -1, 1
             )
@@ -739,22 +776,27 @@ class WeightedSum(Kernel):
     fixing ``w_1 = 1`` to eliminate global scale invariance (leaving exactly ``M - 1`` free
     branch-weight ratios jointly optimized with branch hyperparameters).
 
-    When every branch ``B_j`` is a PSD correlation kernel with ``B_j(0) = 1``,
-    ``R`` is PSD with ``R(0) = 1`` and ``R(d) in [-1, 1]`` for all ``d``.
-    Wrap additive sub-branches in ``NormalizedKernel`` if they do not satisfy
-    ``B_j(0) = 1``. Note that ``KRG`` shares ``theta_bounds`` across free weight
-    ratios ``w_j / w_1`` and branch hyperparameters.
+    Additive or constant-scaled operator branches (such as ``k1 + k2`` or
+    ``(k1 + k2) * (k3 + k4)``) are automatically wrapped in ``NormalizedKernel`` so that
+    each branch satisfies ``B_j(0) = 1``. Custom leaf ``Kernel`` subclasses passed as
+    branches must satisfy ``B_j(0) = 1`` and be positive semidefinite for ``R`` to remain
+    a valid correlation kernel in ``[-1, 1]``. Note that ``KRG`` shares ``theta_bounds``
+    across free weight ratios ``w_j / w_1`` and branch hyperparameters.
     """
 
     def __init__(self, branches, weights=None):
         if not branches:
             raise ValueError("WeightedSum requires at least one branch kernel.")
+        normalized_branches = []
         for b in branches:
             if not isinstance(b, Kernel):
                 raise TypeError(
                     f"All WeightedSum branches must be Kernel instances, got {type(b)}."
                 )
-        self.branches = list(branches)
+            normalized_branches.append(
+                NormalizedKernel(b) if _needs_normalization(b) else b
+            )
+        self.branches = normalized_branches
         self._branch_sizes = [
             int(np.asarray(b.theta, dtype=float).ravel().size) for b in self.branches
         ]
@@ -971,11 +1013,25 @@ class DimKernel(Kernel):
 
 
 def ANOVAKernel(n_dims, max_order=2, base_factory=None, weights=None):
-    """Construct a renormalized functional ANOVA correlation kernel in [-1, 1].
+    """Construct a renormalized additive/interaction correlation kernel in [-1, 1].
 
     Builds a ``WeightedSum`` of coordinate-sliced ``DimKernel`` main effects and
-    interactions up to ``max_order`` (Durrande, Ginsbourger & Roustant, 2012):
+    product interactions up to ``max_order``, inspired by additive/ANOVA-style
+    decompositions (Durrande, Ginsbourger & Roustant, 2012):
         ``R_ANOVA(d) = (sum_p w_p k_p(d_p) + sum_{p<q} w_{pq} k_{pq,1}(d_p) k_{pq,2}(d_q) + ...) / sum(w)``.
+
+    Unlike zero-mean orthogonal ANOVA kernels or shared-lengthscale ``prod_p (1 + k_p)``
+    constructions, each branch owns independent hyperparameters and no orthogonality
+    constraint is enforced.
+
+    Notes
+    -----
+    Because each branch has independent hyperparameters, the total parameter count grows
+    as ``O(n_dims**max_order)`` (for 1-parameter base kernels with ``max_order=2``:
+    14 parameters for ``n_dims=3``, 39 for ``n_dims=5``, 154 for ``n_dims=10``). For
+    higher dimensions (``n_dims >= 8``), prefer ``max_order=1`` (purely additive,
+    ``2 * n_dims - 1`` parameters) or build a sparse ``WeightedSum`` of selected
+    ``DimKernel`` interactions.
 
     Parameters
     ----------
@@ -986,7 +1042,7 @@ def ANOVAKernel(n_dims, max_order=2, base_factory=None, weights=None):
     base_factory : callable, optional
         Factory ``base_factory(dim) -> Kernel`` for 1D base kernels (defaults to ``Matern52([0.5])``).
     weights : array-like, optional
-        Initial positive weights for all generated ANOVA branches.
+        Initial positive weights for all generated branches.
     """
     from itertools import combinations
 
