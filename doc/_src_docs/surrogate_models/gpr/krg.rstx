@@ -62,6 +62,37 @@ All SMT kriging implementations work with only one-dimensional output (ie output
 
 More details about the Kriging approach could be found in [1]_.
 
+Kernel composition and functional ANOVA (``smt.kernels``)
+---------------------------------------------------------
+
+``KRG(corr=...)`` supports arbitrary additive and multiplicative combinations of ``Kernel`` objects from ``smt.kernels`` (using ``+`` and ``*``), automatically wrapped in ``NormalizedKernel`` so that the resulting correlation function satisfies :math:`R(0) = 1` and :math:`R(d) \in [-1, 1]` with exact quotient-rule gradients, Hessians, and spatial derivatives:
+
+* ``NormalizedKernel(corr)`` rescales any positive-at-zero composite kernel via :math:`R(d) = \mathrm{corr}(d) / \mathrm{corr}(0)`.
+* ``WeightedSum(branches, weights=None)`` forms an identifiable convex combination :math:`R(d) = (B_1(d) + \sum_{j=2}^{M} w_j B_j(d)) / (1 + \sum_{j=2}^{M} w_j)` with ``w_1 = 1`` fixed (``M - 1`` free weight ratios jointly optimized with branch hyperparameters).
+* ``DimKernel(base_kernel, dims)`` restricts a kernel to selected input coordinates.
+* ``ANOVAKernel(n_dims, max_order=2, base_factory=None, weights=None)`` constructs a renormalized functional ANOVA correlation kernel combining main effects and interactions up to ``max_order`` [3]_.
+
+.. code-block:: python
+
+   import numpy as np
+   from smt.kernels import ANOVAKernel, DimKernel, Matern32, Matern52, WeightedSum
+   from smt.surrogate_models import KRG
+
+   rng = np.random.default_rng(0)
+   xt = rng.uniform(-np.pi, np.pi, size=(40, 3))
+   yt = np.sin(xt[:, 0]) + 7.0 * np.sin(xt[:, 1]) ** 2 + 0.1 * xt[:, 2] ** 4 * np.sin(xt[:, 0])
+
+   # Functional ANOVA kernel up to pairwise interactions
+   k_anova = ANOVAKernel(n_dims=3, max_order=2)
+   sm = KRG(corr=k_anova, poly="constant", n_start=2, print_global=False)
+   sm.set_training_values(xt, yt)
+   sm.train()
+
+   # Custom weighted combination of coordinate-sliced kernels
+   k_custom = WeightedSum(
+       [DimKernel(Matern32([0.5]), 0) * DimKernel(Matern52([0.5]), 2), DimKernel(Matern52([0.5]), 1)]
+   )
+
 Kriging with categorical or integer variables 
 ---------------------------------------------
 
@@ -86,6 +117,8 @@ Implementation Note: Mixed variables handling is available for all Kriging model
 .. [1] Sacks, J. and Schiller, S. B. and Welch, W. J., Designs for computer experiments, Technometrics 31 (1) (1989) 41--47.
 
 .. [2] E. C. Garrido-Merchan and D. Hernandez-Lobato, Dealing with categorical and integer-valued variables in Bayesian Optimization with Gaussian processes, Neurocomputing 380 (2020) 20-–35.
+
+.. [3] N. Durrande, D. Ginsbourger, and O. Roustant, Additive Covariance Kernels for High-Dimensional Gaussian Process Modeling, Annales de la Faculte des Sciences de Toulouse : Mathematiques 21 (3) (2012) 481--499.
 
 Usage
 -----

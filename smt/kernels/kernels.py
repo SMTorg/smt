@@ -560,6 +560,9 @@ class _Constant(Kernel):
         self.theta = np.array([], dtype=float)
         self.param = np.atleast_1d(np.asarray(param, dtype=float))
 
+    def __eq__(self, k):
+        return type(self) is type(k) and np.array_equal(self.param, k.param)
+
     def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
         n_rows = d.shape[0]
         if grad_ind is not None:
@@ -576,6 +579,9 @@ class Operator(Kernel):
         self.corr1 = corr1
         self.corr2 = corr2
         self.nbaddition = 0  # kept for backward compatibility
+
+    def __eq__(self, k):
+        return type(self) is type(k) and self.corr1 == k.corr1 and self.corr2 == k.corr2
 
     @property
     def theta(self):
@@ -619,6 +625,8 @@ class Sum(Operator):
         if derivative_params is not None:
             r1, dr1 = self.corr1(d, derivative_params=derivative_params)
             r2, dr2 = self.corr2(d, derivative_params=derivative_params)
+            r1 = np.asarray(r1, dtype=float).reshape(-1, 1)
+            r2 = np.asarray(r2, dtype=float).reshape(-1, 1)
             return r1 + r2, dr1 + dr2
 
         return self.corr1(d) + self.corr2(d)
@@ -645,6 +653,8 @@ class Product(Operator):
         if derivative_params is not None:
             r1, dr1 = self.corr1(d, derivative_params=derivative_params)
             r2, dr2 = self.corr2(d, derivative_params=derivative_params)
+            r1 = np.asarray(r1, dtype=float).reshape(-1, 1)
+            r2 = np.asarray(r2, dtype=float).reshape(-1, 1)
             return r1 * r2, dr1 * r2 + r1 * dr2
 
         return self.corr1(d) * self.corr2(d)
@@ -661,9 +671,14 @@ class NormalizedKernel(Kernel):
 
     def __init__(self, corr):
         if not isinstance(corr, Kernel):
-            raise TypeError(f"NormalizedKernel expects a Kernel instance, got {type(corr)}.")
+            raise TypeError(
+                f"NormalizedKernel expects a Kernel instance, got {type(corr)}."
+            )
         self.corr = corr
         self.nbaddition = 0
+
+    def __eq__(self, k):
+        return type(self) is type(k) and self.corr == k.corr
 
     @property
     def theta(self):
@@ -683,27 +698,37 @@ class NormalizedKernel(Kernel):
             )
 
         if grad_ind is not None:
-            f = self.corr(d)
-            r = f / z
-            fi = self.corr(d, grad_ind)
             zi = float(np.asarray(self.corr(zero, grad_ind), dtype=float).ravel()[0])
-            ri = (fi - r * zi) / z
             if hess_ind is None:
-                return ri
-            fj = self.corr(d, hess_ind)
+                fi = np.asarray(self.corr(d, grad_ind), dtype=float).reshape(-1, 1)
+                if zi == 0.0:
+                    return fi / z
+                r = np.asarray(self.corr(d), dtype=float).reshape(-1, 1) / z
+                return (fi - r * zi) / z
+
             zj = float(np.asarray(self.corr(zero, hess_ind), dtype=float).ravel()[0])
-            rj = (fj - r * zj) / z
-            fij = self.corr(d, grad_ind, hess_ind)
             zij = float(
                 np.asarray(self.corr(zero, grad_ind, hess_ind), dtype=float).ravel()[0]
             )
+            fij = np.asarray(self.corr(d, grad_ind, hess_ind), dtype=float).reshape(
+                -1, 1
+            )
+            if zi == 0.0 and zj == 0.0 and zij == 0.0:
+                return fij / z
+
+            r = np.asarray(self.corr(d), dtype=float).reshape(-1, 1) / z
+            fi = np.asarray(self.corr(d, grad_ind), dtype=float).reshape(-1, 1)
+            fj = np.asarray(self.corr(d, hess_ind), dtype=float).reshape(-1, 1)
+            ri = (fi - r * zi) / z
+            rj = (fj - r * zj) / z
             return (fij - r * zij - ri * zj - rj * zi) / z
 
         if derivative_params is not None:
             r, dr = self.corr(d, derivative_params=derivative_params)
+            r = np.asarray(r, dtype=float).reshape(-1, 1)
             return r / z, dr / z
 
-        return self.corr(d) / z
+        return np.asarray(self.corr(d), dtype=float).reshape(-1, 1) / z
 
 
 class WeightedSum(Kernel):
@@ -712,9 +737,13 @@ class WeightedSum(Kernel):
     Computes:
         ``R(d) = (B_1(d) + sum_{j=2}^M w_j * B_j(d)) / (1 + sum_{j=2}^M w_j)``,
     fixing ``w_1 = 1`` to eliminate global scale invariance (leaving exactly ``M - 1`` free
-    branch-weight parameters jointly optimized with branch hyperparameters).
+    branch-weight ratios jointly optimized with branch hyperparameters).
+
     When every branch ``B_j`` is a PSD correlation kernel with ``B_j(0) = 1``,
     ``R`` is PSD with ``R(0) = 1`` and ``R(d) in [-1, 1]`` for all ``d``.
+    Wrap additive sub-branches in ``NormalizedKernel`` if they do not satisfy
+    ``B_j(0) = 1``. Note that ``KRG`` shares ``theta_bounds`` across free weight
+    ratios ``w_j / w_1`` and branch hyperparameters.
     """
 
     def __init__(self, branches, weights=None):
@@ -722,7 +751,9 @@ class WeightedSum(Kernel):
             raise ValueError("WeightedSum requires at least one branch kernel.")
         for b in branches:
             if not isinstance(b, Kernel):
-                raise TypeError(f"All WeightedSum branches must be Kernel instances, got {type(b)}.")
+                raise TypeError(
+                    f"All WeightedSum branches must be Kernel instances, got {type(b)}."
+                )
         self.branches = list(branches)
         self._branch_sizes = [
             int(np.asarray(b.theta, dtype=float).ravel().size) for b in self.branches
@@ -731,13 +762,25 @@ class WeightedSum(Kernel):
         if weights is None:
             self._free_weights = np.ones(max(m - 1, 0), dtype=float)
         else:
-            w_arr = np.maximum(np.asarray(weights, dtype=float).ravel(), 1e-8)
+            w_arr = np.asarray(weights, dtype=float).ravel()
             if w_arr.size != m:
                 raise ValueError(f"Expected {m} weights, got {w_arr.size}.")
+            if np.any(w_arr <= 0.0) or not np.all(np.isfinite(w_arr)):
+                raise ValueError(
+                    "WeightedSum requires finite, strictly positive weights."
+                )
             self._free_weights = (
                 (w_arr[1:] / w_arr[0]) if m > 1 else np.empty(0, dtype=float)
             )
         self.nbaddition = 0
+
+    def __eq__(self, k):
+        return (
+            type(self) is type(k)
+            and np.array_equal(self._free_weights, k._free_weights)
+            and len(self.branches) == len(k.branches)
+            and all(b1 == b2 for b1, b2 in zip(self.branches, k.branches))
+        )
 
     @property
     def theta(self):
@@ -751,6 +794,11 @@ class WeightedSum(Kernel):
     def theta(self, values):
         arr = np.asarray(values, dtype=float).ravel()
         n_free = max(len(self.branches) - 1, 0)
+        expected = n_free + sum(self._branch_sizes)
+        if arr.size != expected:
+            raise ValueError(
+                f"Expected theta of size {expected} for WeightedSum, got {arr.size}."
+            )
         if n_free > 0:
             self._free_weights = np.maximum(arr[:n_free], 1e-12)
         offset = n_free
@@ -800,15 +848,23 @@ class WeightedSum(Kernel):
             k1, b1, l1 = self._decode_param(grad_ind)
             if hess_ind is None:
                 if k1 == "w":
-                    b_vals = [np.atleast_2d(br(d)).reshape(-1, 1) for br in self.branches]
-                    r = sum(wj * bv for wj, bv in zip(w_norm, b_vals))
+                    b_vals = [
+                        np.atleast_2d(br(d)).reshape(-1, 1) for br in self.branches
+                    ]
+                    r = np.zeros((d.shape[0], 1), dtype=float)
+                    for wj, bv in zip(w_norm, b_vals):
+                        r += wj * bv
                     return (b_vals[b1] - r) / w_sum
-                return w_norm[b1] * np.atleast_2d(self.branches[b1](d, l1)).reshape(-1, 1)
+                return w_norm[b1] * np.atleast_2d(self.branches[b1](d, l1)).reshape(
+                    -1, 1
+                )
 
             k2, b2, l2 = self._decode_param(hess_ind)
             if k1 == "w" and k2 == "w":
                 b_vals = [np.atleast_2d(br(d)).reshape(-1, 1) for br in self.branches]
-                r = sum(wj * bv for wj, bv in zip(w_norm, b_vals))
+                r = np.zeros((d.shape[0], 1), dtype=float)
+                for wj, bv in zip(w_norm, b_vals):
+                    r += wj * bv
                 return (2.0 * r - b_vals[b1] - b_vals[b2]) / (w_sum**2)
             if k1 == "w" and k2 == "b":
                 delta = 1.0 if b1 == b2 else 0.0
@@ -820,20 +876,23 @@ class WeightedSum(Kernel):
                 return ((delta - w_norm[b1]) / w_sum) * db
             if b1 != b2:
                 return np.zeros((d.shape[0], 1), dtype=float)
-            return w_norm[b1] * np.atleast_2d(self.branches[b1](d, l1, l2)).reshape(-1, 1)
+            return w_norm[b1] * np.atleast_2d(self.branches[b1](d, l1, l2)).reshape(
+                -1, 1
+            )
 
         if derivative_params is not None:
             r_acc = None
             dr_acc = None
             for wj, br in zip(w_norm, self.branches):
                 rj, drj = br(d, derivative_params=derivative_params)
+                rj = np.asarray(rj, dtype=float).reshape(-1, 1)
                 r_acc = wj * rj if r_acc is None else r_acc + wj * rj
                 dr_acc = wj * drj if dr_acc is None else dr_acc + wj * drj
             return r_acc, dr_acc
 
-        r_acc = None
+        r_acc = np.zeros((d.shape[0], 1), dtype=float)
         for weighted_val in self.branch_values(d):
-            r_acc = weighted_val if r_acc is None else r_acc + weighted_val
+            r_acc += weighted_val
         return r_acc
 
 
@@ -847,12 +906,33 @@ class DimKernel(Kernel):
 
     def __init__(self, base_kernel, dims):
         if not isinstance(base_kernel, Kernel):
-            raise TypeError(f"DimKernel expects a Kernel instance, got {type(base_kernel)}.")
+            raise TypeError(
+                f"DimKernel expects a Kernel instance, got {type(base_kernel)}."
+            )
         self.base_kernel = base_kernel
-        self.dims = (int(dims),) if isinstance(dims, (int, np.integer)) else tuple(int(i) for i in dims)
+        self.dims = (
+            (int(dims),)
+            if isinstance(dims, (int, np.integer))
+            else tuple(int(i) for i in dims)
+        )
         if not self.dims:
             raise ValueError("DimKernel requires at least one dimension index.")
+        if any(i < 0 for i in self.dims):
+            raise ValueError(
+                f"DimKernel dimension indices must be non-negative, got {self.dims}."
+            )
+        if len(set(self.dims)) != len(self.dims):
+            raise ValueError(
+                f"DimKernel dimension indices must be unique, got {self.dims}."
+            )
         self.nbaddition = 0
+
+    def __eq__(self, k):
+        return (
+            type(self) is type(k)
+            and self.dims == k.dims
+            and self.base_kernel == k.base_kernel
+        )
 
     @property
     def theta(self):
@@ -864,6 +944,10 @@ class DimKernel(Kernel):
 
     def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
         d = np.atleast_2d(d)
+        if max(self.dims) >= d.shape[1]:
+            raise IndexError(
+                f"DimKernel dims {self.dims} out of bounds for input with {d.shape[1]} dimensions."
+            )
         idx = list(self.dims)
         d_sub = np.abs(d[:, idx])
 
