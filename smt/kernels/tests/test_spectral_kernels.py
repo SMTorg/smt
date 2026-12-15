@@ -117,12 +117,18 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
         self._assert_grad_and_hess(RatQuad([1.3, 0.9]), self.D1_with_zero)
         self._assert_grad_and_hess(RatQuad([1.1, 2.2, 0.8, 1.5]), self.D2_with_zero)
 
-        # SpectralMixture Q=1 (zero weight degeneracy) and Q=2 (identifiable w_2)
+        # SpectralMixture Q=1 (no weight), Q=2 (1 free weight), and Q=3 (off-diagonal weight-weight Hessian)
         self._assert_grad_and_hess(
             SpectralMixture([0.07, 0.85], n_components=1, n_dims=1), self.D1_with_zero
         )
         self._assert_grad_and_hess(
             SpectralMixture([0.7, 0.06, 0.11, 0.5, 1.2], n_components=2, n_dims=1),
+            self.D1_with_zero,
+        )
+        self._assert_grad_and_hess(
+            SpectralMixture(
+                [0.6, 1.3, 0.04, 0.07, 0.10, 0.4, 0.9, 1.6], n_components=3, n_dims=1
+            ),
             self.D1_with_zero,
         )
         self._assert_grad_and_hess(
@@ -183,33 +189,33 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
         sm_builtin.train()
         sm_obj.train()
 
-        # Verify end-to-end equivalence using only KRG's public API (no private evaluator hooks)
+        # Verify exact end-to-end equivalence using only KRG's public API
         np.testing.assert_allclose(
-            sm_obj.optimal_theta, sm_builtin.optimal_theta, rtol=1e-2, atol=1e-2
+            sm_obj.optimal_theta, sm_builtin.optimal_theta, rtol=1e-8, atol=1e-8
         )
         self.assertAlmostEqual(
             float(np.asarray(sm_obj.optimal_rlf_value).ravel()[0]),
             float(np.asarray(sm_builtin.optimal_rlf_value).ravel()[0]),
-            places=3,
+            places=8,
         )
         np.testing.assert_allclose(
             sm_obj.predict_values(xq),
             sm_builtin.predict_values(xq),
-            rtol=1e-2,
-            atol=1e-2,
+            rtol=1e-8,
+            atol=1e-8,
         )
         np.testing.assert_allclose(
             sm_obj.predict_variances(xq),
             sm_builtin.predict_variances(xq),
-            rtol=1e-2,
-            atol=1e-2,
+            rtol=1e-8,
+            atol=1e-8,
         )
         for kx in range(2):
             np.testing.assert_allclose(
                 sm_obj.predict_derivatives(xq, kx),
                 sm_builtin.predict_derivatives(xq, kx),
-                rtol=1e-2,
-                atol=1e-2,
+                rtol=1e-8,
+                atol=1e-8,
             )
 
     def test_deepcopy_and_pickle_roundtrip(self):
@@ -277,9 +283,15 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
             r_ref, dr_ref = kern(d[sl], derivative_params={"dx": dx[sl]})
             np.testing.assert_allclose(r_all[sl], r_ref, atol=1e-12)
             np.testing.assert_allclose(dr_all[sl], dr_ref, atol=1e-12)
-            g_all = kern(d, grad_ind=0)
-            g_ref = kern(d[sl], grad_ind=0)
-            np.testing.assert_allclose(g_all[sl], g_ref, atol=1e-12)
+            # Exercise first, middle (v), and last (mu/scale) parameters + Hessians across chunk boundary
+            indices = sorted({0, kern.theta.size // 2, kern.theta.size - 1})
+            for gi in indices:
+                g_all = kern(d, grad_ind=gi)
+                g_ref = kern(d[sl], grad_ind=gi)
+                np.testing.assert_allclose(g_all[sl], g_ref, atol=1e-12)
+                h_all = kern(d, grad_ind=gi, hess_ind=indices[-1])
+                h_ref = kern(d[sl], grad_ind=gi, hess_ind=indices[-1])
+                np.testing.assert_allclose(h_all[sl], h_ref, atol=1e-12)
 
     def test_krg_training_composition_and_predict_derivatives(self):
         rng = np.random.default_rng(11)
@@ -407,7 +419,22 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
         self.assertAlmostEqual(float(sm_grid.theta[5]), exp_mu0, delta=0.05 * exp_mu0)
         self.assertAlmostEqual(float(sm_grid.theta[6]), exp_mu1, delta=0.05 * exp_mu1)
 
-        # 3. Validation errors including mismatched n_dims vs lag columns
+        # 3. Actionable warnings: high-frequency mu > 20 (default KRG upper bound) & short-series fallback
+        t_hi = np.linspace(0.0, 25.0, 250).reshape(-1, 1)
+        y_hi = np.sin(2.0 * np.pi * 3.5 * t_hi).ravel()
+        with self.assertWarns(UserWarning) as cm_hi:
+            sm_hi = SpectralMixture.from_periodogram(t_hi, y_hi, n_components=2)
+        self.assertTrue(any("theta_bounds" in str(w.message) for w in cm_hi.warnings))
+        self.assertGreater(float(np.max(sm_hi.theta[3:])), 20.0)
+
+        t_short = np.linspace(0.0, 1.0, 5).reshape(-1, 1)
+        with self.assertWarns(UserWarning) as cm_short:
+            SpectralMixture.from_periodogram(
+                t_short, np.sin(t_short).ravel(), n_components=2
+            )
+        self.assertTrue(any("fallback" in str(w.message) for w in cm_short.warnings))
+
+        # 4. Validation errors including mismatched n_dims vs lag columns
         with self.assertRaises(ValueError):
             SpectralMixture([1.0, 2.0, 3.0], n_dims=1)
         with self.assertRaises(ValueError):

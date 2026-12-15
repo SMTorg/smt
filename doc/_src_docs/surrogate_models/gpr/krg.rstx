@@ -71,6 +71,27 @@ In addition to string identifiers, ``KRG(corr=...)`` accepts composable ``Kernel
 * ``RatQuad(theta)`` implements the product Rational Quadratic kernel :math:`\prod_{p=1}^{D} (1 + d_p^2 / (2 \alpha_p s_p))^{-\alpha_p}` with ``theta = [alpha_1..alpha_D, s_1..s_D]``.
 * ``SpectralMixture(theta, n_components, n_dims)`` implements the normalized Bochner tensor-product spectral mixture kernel [4]_ with ``w_1 = 1`` fixed for identifiability (``(Q - 1) + 2 Q D`` parameters) and ``SpectralMixture.from_periodogram(X, y, n_components)`` for FFT initialization. Because ``theta_bounds`` is shared across weights, spectral variances, and standardized frequencies, adjust ``theta_bounds`` and use multi-start optimization (e.g., ``n_start >= 5``) for high-frequency or multimodal series.
 
+.. code-block:: python
+
+   import numpy as np
+   from smt.kernels import RatQuad, SpectralMixture, SquarExp
+   from smt.surrogate_models import KRG
+
+   xt = np.linspace(-3.0, 3.0, 41).reshape(-1, 1)
+   yt = np.sinc(xt).ravel()
+
+   # Spectral Mixture initialized from the detrended FFT periodogram
+   k_sm = SpectralMixture.from_periodogram(xt, yt, n_components=2)
+   sm = KRG(corr=k_sm, poly="constant", n_start=5, print_global=False)
+   sm.set_training_values(xt, yt)
+   sm.train()
+
+   # Composite kernel combining SquarExp and RatQuad
+   k_comp = SquarExp([0.5]) + RatQuad([1.0, 1.0])
+   sm_comp = KRG(corr=k_comp, poly="linear", n_start=5, print_global=False)
+   sm_comp.set_training_values(xt, yt)
+   sm_comp.train()
+
 Kriging with categorical or integer variables 
 ---------------------------------------------
 

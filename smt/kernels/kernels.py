@@ -1,4 +1,5 @@
 from abc import ABCMeta, abstractmethod
+import warnings
 
 import numpy as np
 
@@ -360,14 +361,33 @@ class SpectralMixture(Kernel):
                             dim_mus.append(mu_std)
                         if len(dim_mus) >= q:
                             break
-            while len(dim_mus) < q:
-                dim_mus.append(0.05 * (len(dim_mus) + 1))
+            if len(dim_mus) < q:
+                warnings.warn(
+                    f"SpectralMixture.from_periodogram found only {len(dim_mus)}/{q} "
+                    f"distinct spectral peaks along dimension {p} ({u_uniq.size} unique "
+                    f"points); filling remaining frequencies with default fallback values.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                while len(dim_mus) < q:
+                    dim_mus.append(0.05 * (len(dim_mus) + 1))
             per_dim_freqs.append(dim_mus[:q])
 
         for qi in range(q):
             for p in range(n_dims):
                 vs.append(0.02)
                 mus.append(per_dim_freqs[p][qi])
+
+        max_mu = max(mus) if mus else 0.0
+        if max_mu > 20.0:
+            suggested_hi = float(np.ceil(max_mu * 2.0))
+            warnings.warn(
+                f"SpectralMixture.from_periodogram initialized standardized frequency "
+                f"mu={max_mu:.2f}, which exceeds KRG's default upper theta_bounds=20.0. "
+                f"Pass theta_bounds=[1e-6, {suggested_hi:.1f}] to KRG to prevent random fallback.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         return cls(theta=w_free + vs + mus, n_components=q, n_dims=n_dims)
 
