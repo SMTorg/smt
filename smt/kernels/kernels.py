@@ -113,7 +113,9 @@ class SquarExp(Kernel):
             )
 
         d_sq = d**2
-        r = np.exp(-np.sum(theta.reshape(1, n_components) * d_sq, axis=1, keepdims=True))
+        r = np.exp(
+            -np.sum(theta.reshape(1, n_components) * d_sq, axis=1, keepdims=True)
+        )
 
         if grad_ind is not None:
             out = -d_sq[:, grad_ind : grad_ind + 1] * r
@@ -211,7 +213,9 @@ class SpectralMixture(Kernel):
                 f"got {arr.size}."
             )
         self.n_dims = int(n_dims)
-        self.n_components = int(n_components) if n_components is not None else (arr.size // per_comp)
+        self.n_components = (
+            int(n_components) if n_components is not None else (arr.size // per_comp)
+        )
         if self.n_components * per_comp != arr.size:
             raise ValueError(
                 f"SpectralMixture expected {self.n_components * per_comp} parameters, got {arr.size}."
@@ -250,10 +254,15 @@ class SpectralMixture(Kernel):
                     power = np.abs(np.fft.rfft(r_grid)) ** 2
                     power[0] = 0.0
                     span = float(u_s[-1] - u_s[0])
-                    valid = np.where((freqs >= 1.5 / max(span, 1e-9)) & (freqs <= 0.45 / dt))[0]
+                    valid = np.where(
+                        (freqs >= 1.5 / max(span, 1e-9)) & (freqs <= 0.45 / dt)
+                    )[0]
                     for idx in valid[np.argsort(power[valid])[::-1]]:
                         mu_std = max(float(freqs[idx] * std_u), 1e-3)
-                        if all(abs(mu_std - prev) / max(prev, 1e-9) > 0.15 for prev in dim_mus):
+                        if all(
+                            abs(mu_std - prev) / max(prev, 1e-9) > 0.15
+                            for prev in dim_mus
+                        ):
                             dim_mus.append(mu_std)
                         if len(dim_mus) >= q:
                             break
@@ -310,6 +319,7 @@ class SpectralMixture(Kernel):
         r = np.sum(w_norm[None, :] * c_mat, axis=1, keepdims=True)  # (N, 1)
 
         if grad_ind is not None:
+
             def _decode(idx):
                 if idx < q:
                     return ("w", idx, -1)
@@ -321,10 +331,21 @@ class SpectralMixture(Kernel):
 
             def _dc_dphi(kind, qi, pi):
                 if kind == "v":
-                    return -2.0 * (np.pi**2) * (d[:, pi : pi + 1] ** 2) * c_mat[:, qi : qi + 1]
+                    return (
+                        -2.0
+                        * (np.pi**2)
+                        * (d[:, pi : pi + 1] ** 2)
+                        * c_mat[:, qi : qi + 1]
+                    )
                 # kind == "mu"
                 p_excl = self._prod_except(g_mat[:, qi, :], {pi})
-                return -2.0 * np.pi * d[:, pi : pi + 1] * h_mat[:, qi, pi : pi + 1] * p_excl
+                return (
+                    -2.0
+                    * np.pi
+                    * d[:, pi : pi + 1]
+                    * h_mat[:, qi, pi : pi + 1]
+                    * p_excl
+                )
 
             k1, q1, p1 = _decode(grad_ind)
             if hess_ind is None:
@@ -334,7 +355,9 @@ class SpectralMixture(Kernel):
 
             k2, q2, p2 = _decode(hess_ind)
             if k1 == "w" and k2 == "w":
-                return (2.0 * r - c_mat[:, q1 : q1 + 1] - c_mat[:, q2 : q2 + 1]) / (w_sum**2)
+                return (2.0 * r - c_mat[:, q1 : q1 + 1] - c_mat[:, q2 : q2 + 1]) / (
+                    w_sum**2
+                )
             if k1 == "w" and k2 != "w":
                 delta = 1.0 if q1 == q2 else 0.0
                 return ((delta - w_norm[q2]) / w_sum) * _dc_dphi(k2, q2, p2)
@@ -378,7 +401,9 @@ class SpectralMixture(Kernel):
                 return w_norm[q1] * d2c
             # Both are mu
             if p1 == p2:
-                d2c = -4.0 * (np.pi**2) * (d[:, p1 : p1 + 1] ** 2) * c_mat[:, q1 : q1 + 1]
+                d2c = (
+                    -4.0 * (np.pi**2) * (d[:, p1 : p1 + 1] ** 2) * c_mat[:, q1 : q1 + 1]
+                )
             else:
                 p_excl = self._prod_except(g_mat[:, q1, :], {p1, p2})
                 d2c = (

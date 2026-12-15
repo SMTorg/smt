@@ -63,7 +63,9 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
         self._assert_psd_and_unit_diag(RatQuad([1.2, 0.8]), self.D1, 12)
         self._assert_psd_and_unit_diag(RatQuad([0.9, 1.8, 0.7, 1.4]), self.D2, 12)
 
-        sm1 = SpectralMixture([0.6, 0.4, 0.05, 0.08, 0.7, 1.6], n_components=2, n_dims=1)
+        sm1 = SpectralMixture(
+            [0.6, 0.4, 0.05, 0.08, 0.7, 1.6], n_components=2, n_dims=1
+        )
         R1 = self._assert_psd_and_unit_diag(sm1, self.D1, 12)
         self.assertLess(float(R1.min()), 0.0)
 
@@ -128,7 +130,9 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
                 # Verify spatial derivatives via central finite differences
                 eps = 1e-6
                 dy_ana = sm.predict_derivatives(xq, 0)
-                dy_fd = (sm.predict_values(xq + eps) - sm.predict_values(xq - eps)) / (2.0 * eps)
+                dy_fd = (sm.predict_values(xq + eps) - sm.predict_values(xq - eps)) / (
+                    2.0 * eps
+                )
                 np.testing.assert_allclose(dy_ana, dy_fd, rtol=1e-5, atol=1e-5)
 
         # 2D predict_derivatives check for SquarExp, RatQuad and SpectralMixture
@@ -155,9 +159,10 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
                 dx_step = np.zeros_like(xq2)
                 dx_step[:, kx] = eps
                 dy_ana = sm2.predict_derivatives(xq2, kx)
-                dy_fd = (sm2.predict_values(xq2 + dx_step) - sm2.predict_values(xq2 - dx_step)) / (
-                    2.0 * eps
-                )
+                dy_fd = (
+                    sm2.predict_values(xq2 + dx_step)
+                    - sm2.predict_values(xq2 - dx_step)
+                ) / (2.0 * eps)
                 np.testing.assert_allclose(dy_ana, dy_fd, rtol=1e-5, atol=1e-5)
 
     def test_from_periodogram_and_validation_errors(self):
