@@ -183,15 +183,7 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
         sm_builtin.train()
         sm_obj.train()
 
-        # 1. Exact likelihood equality at identical hyperparameters inside SMT's evaluator
-        th_check = np.array([0.4, 0.9])
-        rlf_builtin, _ = sm_builtin._likelihood_evaluator.evaluate(th_check)
-        rlf_obj, _ = sm_obj._likelihood_evaluator.evaluate(th_check)
-        self.assertAlmostEqual(float(rlf_obj), float(rlf_builtin), places=11)
-
-        # Restore optimal parameters and verify end-to-end trained equivalence
-        sm_builtin._likelihood_evaluator.evaluate(sm_builtin.optimal_theta)
-        sm_obj._likelihood_evaluator.evaluate(sm_obj.optimal_theta)
+        # Verify end-to-end equivalence using only KRG's public API (no private evaluator hooks)
         np.testing.assert_allclose(
             sm_obj.optimal_theta, sm_builtin.optimal_theta, rtol=1e-2, atol=1e-2
         )
@@ -203,6 +195,12 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
         np.testing.assert_allclose(
             sm_obj.predict_values(xq),
             sm_builtin.predict_values(xq),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        np.testing.assert_allclose(
+            sm_obj.predict_variances(xq),
+            sm_builtin.predict_variances(xq),
             rtol=1e-2,
             atol=1e-2,
         )
@@ -246,6 +244,7 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
                 hyper_opt="Cobyla",
                 n_start=1,
                 nugget=1e-5,
+                seed=42,
                 print_global=False,
             )
             sm.set_training_values(xt, yt)
@@ -259,20 +258,28 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
             )
 
     def test_chunked_large_evaluation_consistency(self):
-        # Verify N > 10_000 chunk boundary produces exact values & derivatives
+        # Verify N > 10_000 chunk boundary produces exact values & derivatives for all 3 kernels
         rng = np.random.default_rng(9)
         dx = rng.uniform(-2.0, 2.0, size=(10050, 2))
         d = np.abs(dx)
-        sm_k = SpectralMixture(
-            [1.2, 0.05, 0.08, 0.04, 0.09, 0.6, 0.35, 1.0, 0.7],
-            n_components=2,
-            n_dims=2,
-        )
-        r_all, dr_all = sm_k(d, derivative_params={"dx": dx})
         sl = slice(9995, 10010)
-        r_ref, dr_ref = sm_k(d[sl], derivative_params={"dx": dx[sl]})
-        np.testing.assert_allclose(r_all[sl], r_ref, atol=1e-12)
-        np.testing.assert_allclose(dr_all[sl], dr_ref, atol=1e-12)
+        chunked_kernels = [
+            SquarExp([0.5, 1.1]),
+            RatQuad([1.2, 2.0, 0.8, 1.4]),
+            SpectralMixture(
+                [1.2, 0.05, 0.08, 0.04, 0.09, 0.6, 0.35, 1.0, 0.7],
+                n_components=2,
+                n_dims=2,
+            ),
+        ]
+        for kern in chunked_kernels:
+            r_all, dr_all = kern(d, derivative_params={"dx": dx})
+            r_ref, dr_ref = kern(d[sl], derivative_params={"dx": dx[sl]})
+            np.testing.assert_allclose(r_all[sl], r_ref, atol=1e-12)
+            np.testing.assert_allclose(dr_all[sl], dr_ref, atol=1e-12)
+            g_all = kern(d, grad_ind=0)
+            g_ref = kern(d[sl], grad_ind=0)
+            np.testing.assert_allclose(g_all[sl], g_ref, atol=1e-12)
 
     def test_krg_training_composition_and_predict_derivatives(self):
         rng = np.random.default_rng(11)
@@ -293,6 +300,7 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
                     hyper_opt=opt,
                     n_start=2,
                     nugget=1e-5,
+                    seed=42,
                     print_global=False,
                 )
                 sm.set_training_values(xt, yt)
@@ -324,6 +332,7 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
                 hyper_opt="Cobyla",
                 n_start=2,
                 nugget=1e-5,
+                seed=42,
                 print_global=False,
             )
             sm_c.set_training_values(xt, yt)
@@ -352,6 +361,7 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
                 hyper_opt="Cobyla",
                 n_start=1,
                 nugget=1e-5,
+                seed=42,
                 print_global=False,
             )
             sm2.set_training_values(X2, y2)
@@ -380,9 +390,10 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
             float(sm_k.theta[3]), expected_mu, delta=0.05 * expected_mu
         )
 
-        # 2. Well-sampled 2D Cartesian grid (16x16 on [0,4]^2, Nyquist = 1.875 > 1.0)
-        #    verifying duplicate-abscissa aggregation AND frequency recovery on both axes
-        g1, g2 = np.meshgrid(np.linspace(0.0, 4.0, 16), np.linspace(0.0, 4.0, 16))
+        # 2. Well-sampled 2D Cartesian grid (16x16 on [0, 4) with dt=0.25 -> exact FFT bin at f=1.0,
+        #    Nyquist = 2.0 > 1.0) verifying duplicate-abscissa aggregation AND exact frequency recovery
+        axis = np.linspace(0.0, 4.0, 16, endpoint=False)
+        g1, g2 = np.meshgrid(axis, axis)
         X_grid = np.column_stack([g1.ravel(), g2.ravel()])
         y_grid = np.sin(2.0 * np.pi * X_grid[:, 0]) + 0.5 * np.cos(
             2.0 * np.pi * X_grid[:, 1]
@@ -393,8 +404,8 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
         # theta layout: [w_2, v_{1,0}, v_{1,1}, v_{2,0}, v_{2,1}, mu_{1,0}, mu_{1,1}, mu_{2,0}, mu_{2,1}]
         exp_mu0 = 1.0 * float(np.std(X_grid[:, 0], ddof=1))
         exp_mu1 = 1.0 * float(np.std(X_grid[:, 1], ddof=1))
-        self.assertAlmostEqual(float(sm_grid.theta[5]), exp_mu0, delta=0.1 * exp_mu0)
-        self.assertAlmostEqual(float(sm_grid.theta[6]), exp_mu1, delta=0.1 * exp_mu1)
+        self.assertAlmostEqual(float(sm_grid.theta[5]), exp_mu0, delta=0.05 * exp_mu0)
+        self.assertAlmostEqual(float(sm_grid.theta[6]), exp_mu1, delta=0.05 * exp_mu1)
 
         # 3. Validation errors including mismatched n_dims vs lag columns
         with self.assertRaises(ValueError):

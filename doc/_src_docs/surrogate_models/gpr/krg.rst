@@ -49,15 +49,6 @@ Exponential Squared Sine correlation function:
 
 These correlation functions are called by 'abs_exp' (exponential), 'squar_exp' (Gaussian), 'matern52','matern32' and 'squar_sin_exp' in SMT.
 
-Composable kernel objects (``smt.kernels``)
--------------------------------------------
-
-In addition to string identifiers, ``KRG(corr=...)`` accepts composable ``Kernel`` objects from ``smt.kernels`` (including ``SquarExp``, ``RatQuad``, ``SpectralMixture``, ``Matern32``, ``Matern52``, ``PowExp``, and ``SquarSinExp``) combined with ``+`` and ``*`` [3]_.
-
-* ``SquarExp(theta)`` implements the squared-exponential correlation function directly on absolute componentwise lags :math:`d = |{\bf x} - {\bf x}'|`.
-* ``RatQuad(theta)`` implements the product Rational Quadratic kernel :math:`\prod_{p=1}^{D} (1 + d_p^2 / (2 \alpha_p s_p))^{-\alpha_p}` with ``theta = [alpha_1..alpha_D, s_1..s_D]``.
-* ``SpectralMixture(theta, n_components, n_dims)`` implements the normalized Bochner tensor-product spectral mixture kernel [4]_ with ``w_1 = 1`` fixed for identifiability (``(Q - 1) + 2 Q D`` parameters) and ``SpectralMixture.from_periodogram(X, y, n_components)`` for FFT initialization. Because ``theta_bounds`` is shared across weights, spectral variances, and standardized frequencies, adjust ``theta_bounds`` and use multi-start optimization (e.g., ``n_start >= 5``) for high-frequency or multimodal series.
-
 The deterministic term :math:`\sum\limits_{i=1}^k\beta_i f_i({\bf x})` can be replaced by a constant, a linear model, or a quadratic model.
 These three types are available in SMT.
 
@@ -69,6 +60,15 @@ In the implementations, data are normalized by substracting the mean from each v
 All SMT kriging implementations work with only one-dimensional output (ie output training data must be vector-like).
 
 More details about the Kriging approach could be found in [1]_.
+
+Composable kernel objects (``smt.kernels``)
+-------------------------------------------
+
+In addition to string identifiers, ``KRG(corr=...)`` accepts composable ``Kernel`` objects from ``smt.kernels`` (including ``SquarExp``, ``RatQuad``, ``SpectralMixture``, ``Matern32``, ``Matern52``, ``PowExp``, and ``SquarSinExp``) combined with ``+`` and ``*`` [3]_.
+
+* ``SquarExp(theta)`` implements the squared-exponential correlation function directly on absolute componentwise lags :math:`d = |{\bf x} - {\bf x}'|`.
+* ``RatQuad(theta)`` implements the product Rational Quadratic kernel :math:`\prod_{p=1}^{D} (1 + d_p^2 / (2 \alpha_p s_p))^{-\alpha_p}` with ``theta = [alpha_1..alpha_D, s_1..s_D]``.
+* ``SpectralMixture(theta, n_components, n_dims)`` implements the normalized Bochner tensor-product spectral mixture kernel [4]_ with ``w_1 = 1`` fixed for identifiability (``(Q - 1) + 2 Q D`` parameters) and ``SpectralMixture.from_periodogram(X, y, n_components)`` for FFT initialization. Because ``theta_bounds`` is shared across weights, spectral variances, and standardized frequencies, adjust ``theta_bounds`` and use multi-start optimization (e.g., ``n_start >= 5``) for high-frequency or multimodal series.
 
 Kriging with categorical or integer variables 
 ---------------------------------------------

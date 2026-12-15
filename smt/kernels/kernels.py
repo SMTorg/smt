@@ -310,8 +310,10 @@ class SpectralMixture(Kernel):
         Frequencies are scaled to SMT's standardized input coordinates using sample
         standard deviation ``ddof=1`` (matching ``smt.utils.misc.standardization``).
         Duplicate coordinate values (e.g., regular grids) are aggregated by mean
-        before uniform resampling. In multi-dimensional settings (``D > 1``), each
-        axis is analyzed marginally; pairing with ``n_start >= 5`` in ``KRG`` is advised.
+        before uniform resampling. Note that on non-uniform or multi-dimensional
+        designs (such as LHS), linear resampling onto a uniform grid and marginal
+        axis-by-axis analysis smooth the empirical spectrum; pairing this warm-start
+        with multi-start optimization (``n_start >= 5`` in ``KRG``) is advised.
         """
         X_arr = np.atleast_2d(np.asarray(X, dtype=float))
         y_arr = np.asarray(y, dtype=float).ravel()
