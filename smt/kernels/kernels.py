@@ -95,6 +95,325 @@ class PowExp(Kernel):
         return r
 
 
+class SquarExp(Kernel):
+    """Squared-exponential (RBF) correlation kernel on absolute componentwise lags.
+
+    Computes ``r(d) = exp(-sum_p theta_p * d_p^2)`` directly on non-negative lags
+    ``d = |x - x'|``, providing C^infinity smoothness when instantiated or composed
+    as a ``Kernel`` object alongside other SMT kernels.
+    """
+
+    def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
+        d = np.atleast_2d(d)
+        theta = np.asarray(self.theta, dtype=float).ravel()
+        n_components = d.shape[1]
+        if theta.size != n_components:
+            raise ValueError(
+                f"SquarExp theta length ({theta.size}) must equal input dimension ({n_components})."
+            )
+
+        d_sq = d**2
+        r = np.exp(-np.sum(theta.reshape(1, n_components) * d_sq, axis=1, keepdims=True))
+
+        if grad_ind is not None:
+            out = -d_sq[:, grad_ind : grad_ind + 1] * r
+            if hess_ind is not None:
+                out = -d_sq[:, hess_ind : hess_ind + 1] * out
+            return out
+
+        if derivative_params is not None:
+            dx = np.atleast_2d(derivative_params["dx"])
+            dr = -2.0 * theta.reshape(1, n_components) * dx * r
+            return r, dr
+
+        return r
+
+
+class RatQuad(Kernel):
+    """Product Rational Quadratic correlation kernel for multi-scale modeling.
+
+    Computes:
+        ``r(d) = prod_{p=1}^D (1 + d_p^2 / (2 * alpha_p * scale_p))^(-alpha_p)``
+    with ``theta = [alpha_1, ..., alpha_D, scale_1, ..., scale_D]`` (length ``2 * D``).
+    In 1D, this matches ``(1 + d^2 / (2 * alpha * scale))^(-alpha)``.
+    """
+
+    def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
+        d = np.atleast_2d(d)
+        theta = np.asarray(self.theta, dtype=float).ravel()
+        n_components = d.shape[1]
+        if theta.size != 2 * n_components:
+            raise ValueError(
+                f"RatQuad theta length ({theta.size}) must equal 2 * n_dim ({2 * n_components})."
+            )
+
+        alpha = np.maximum(theta[:n_components], 1e-12)
+        scale = np.maximum(theta[n_components:], 1e-12)
+        d_sq = d**2
+        u = 1.0 + d_sq / (2.0 * alpha.reshape(1, -1) * scale.reshape(1, -1))
+        r = np.prod(u ** (-alpha.reshape(1, -1)), axis=1, keepdims=True)
+
+        if grad_ind is not None:
+            # First-order log-derivatives A_p = d(ln f_p)/d(alpha_p), B_p = d(ln f_p)/d(scale_p)
+            def _log_deriv(idx):
+                if idx < n_components:
+                    up = u[:, idx : idx + 1]
+                    return 1.0 - 1.0 / up - np.log(up)
+                p = idx - n_components
+                return d_sq[:, p : p + 1] / (2.0 * (scale[p] ** 2) * u[:, p : p + 1])
+
+            g_i = _log_deriv(grad_ind)
+            if hess_ind is None:
+                return g_i * r
+
+            g_j = _log_deriv(hess_ind)
+            p_i = grad_ind % n_components
+            p_j = hess_ind % n_components
+            if p_i != p_j:
+                return g_i * g_j * r
+
+            up = u[:, p_i : p_i + 1]
+            if grad_ind < n_components and hess_ind < n_components:
+                extra = ((up - 1.0) ** 2) / (alpha[p_i] * (up**2))
+            elif grad_ind >= n_components and hess_ind >= n_components:
+                extra = -g_i * (up + 1.0) / (scale[p_i] * up)
+            else:
+                extra = ((up - 1.0) ** 2) / (scale[p_i] * (up**2))
+            return (g_i * g_j + extra) * r
+
+        if derivative_params is not None:
+            dx = np.atleast_2d(derivative_params["dx"])
+            dr = -(dx / (scale.reshape(1, -1) * u)) * r
+            return r, dr
+
+        return r
+
+
+class SpectralMixture(Kernel):
+    """Normalized Spectral Mixture correlation kernel (Wilson & Adams, ICML 2013).
+
+    For ``D``-dimensional lags ``d`` and ``Q`` spectral components:
+        ``r(d) = (sum_{q=1}^Q w_q * prod_{p=1}^D exp(-2*pi^2 * d_p^2 * v_{q,p}) * cos(2*pi * d_p * mu_{q,p}))
+                 / (sum_{q=1}^Q w_q)``,
+    guaranteed positive semi-definite by Bochner's theorem with ``r(0) = 1`` and
+    ``r(d) in [-1, 1]``.
+
+    Parameter vector ``theta`` has length ``Q * (1 + 2 * D)`` laid out as:
+        ``[w_1..w_Q, v_{1,1}..v_{Q,D}, mu_{1,1}..mu_{Q,D}]``.
+    """
+
+    def __init__(self, theta, n_components=None, n_dims=1):
+        arr = np.asarray(theta, dtype=float).ravel()
+        per_comp = 1 + 2 * int(n_dims)
+        if arr.size % per_comp != 0 or arr.size == 0:
+            raise ValueError(
+                f"SpectralMixture theta length must be a positive multiple of (1 + 2*n_dims)={per_comp}, "
+                f"got {arr.size}."
+            )
+        self.n_dims = int(n_dims)
+        self.n_components = int(n_components) if n_components is not None else (arr.size // per_comp)
+        if self.n_components * per_comp != arr.size:
+            raise ValueError(
+                f"SpectralMixture expected {self.n_components * per_comp} parameters, got {arr.size}."
+            )
+        super().__init__(arr)
+
+    @classmethod
+    def from_periodogram(cls, X, y, n_components=2):
+        """Initialize a SpectralMixture kernel from the top-Q peaks of the detrended FFT periodogram.
+
+        Frequencies are scaled to SMT's standardized input coordinates (``X / std(X)``).
+        """
+        X_arr = np.atleast_2d(np.asarray(X, dtype=float))
+        y_arr = np.asarray(y, dtype=float).ravel()
+        n_samples, n_dims = X_arr.shape
+        q = int(n_components)
+
+        ws = [1.0 / q] * q
+        vs = []
+        mus = []
+        per_dim_freqs = []
+        for p in range(n_dims):
+            u = X_arr[:, p]
+            std_u = max(float(np.std(u)), 1e-6)
+            dim_mus = []
+            if n_samples >= 8 and float(u.max() - u.min()) > 1e-12:
+                order = np.argsort(u)
+                u_s, y_s = u[order], y_arr[order]
+                poly = np.polyfit(u_s, y_s, 1)
+                resid = y_s - np.polyval(poly, u_s)
+                u_grid = np.linspace(u_s[0], u_s[-1], n_samples)
+                r_grid = np.interp(u_grid, u_s, resid)
+                dt = float(u_grid[1] - u_grid[0])
+                if dt > 0:
+                    freqs = np.fft.rfftfreq(n_samples, d=dt)
+                    power = np.abs(np.fft.rfft(r_grid)) ** 2
+                    power[0] = 0.0
+                    span = float(u_s[-1] - u_s[0])
+                    valid = np.where((freqs >= 1.5 / max(span, 1e-9)) & (freqs <= 0.45 / dt))[0]
+                    for idx in valid[np.argsort(power[valid])[::-1]]:
+                        mu_std = max(float(freqs[idx] * std_u), 1e-3)
+                        if all(abs(mu_std - prev) / max(prev, 1e-9) > 0.15 for prev in dim_mus):
+                            dim_mus.append(mu_std)
+                        if len(dim_mus) >= q:
+                            break
+            while len(dim_mus) < q:
+                dim_mus.append(0.05 * (len(dim_mus) + 1))
+            per_dim_freqs.append(dim_mus[:q])
+
+        for qi in range(q):
+            for p in range(n_dims):
+                vs.append(0.02)
+                mus.append(per_dim_freqs[p][qi])
+
+        return cls(theta=ws + vs + mus, n_components=q, n_dims=n_dims)
+
+    def _unpack(self, d_dim):
+        q = self.n_components
+        th = np.asarray(self.theta, dtype=float).ravel()
+        expected = q * (1 + 2 * d_dim)
+        if th.size != expected:
+            raise ValueError(
+                f"SpectralMixture theta length ({th.size}) does not match Q*(1+2*D)={expected}."
+            )
+        w = np.maximum(th[:q], 1e-12)
+        v = np.maximum(th[q : q + q * d_dim], 1e-12).reshape(q, d_dim)
+        mu = th[q + q * d_dim : q + 2 * q * d_dim].reshape(q, d_dim)
+        return w, v, mu
+
+    @staticmethod
+    def _prod_except(mat, skip_cols):
+        """Product along axis=1 excluding column indices in skip_cols."""
+        n_rows, n_cols = mat.shape
+        out = np.ones((n_rows, 1), dtype=float)
+        for col in range(n_cols):
+            if col not in skip_cols:
+                out *= mat[:, col : col + 1]
+        return out
+
+    def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
+        d = np.atleast_2d(np.asarray(d, dtype=float))
+        n_rows, d_dim = d.shape
+        q = self.n_components
+        w, v, mu = self._unpack(d_dim)
+        w_sum = float(np.sum(w))
+        w_norm = w / w_sum
+
+        # Per-component per-dimension factors: shape (N, Q, D)
+        d3 = d[:, None, :]
+        exp_f = np.exp(-2.0 * (np.pi**2) * (d3**2) * v[None, :, :])
+        cos_f = np.cos(2.0 * np.pi * d3 * mu[None, :, :])
+        sin_f = np.sin(2.0 * np.pi * d3 * mu[None, :, :])
+        g_mat = exp_f * cos_f
+        h_mat = exp_f * sin_f
+        c_mat = np.prod(g_mat, axis=2)  # (N, Q)
+        r = np.sum(w_norm[None, :] * c_mat, axis=1, keepdims=True)  # (N, 1)
+
+        if grad_ind is not None:
+            def _decode(idx):
+                if idx < q:
+                    return ("w", idx, -1)
+                if idx < q + q * d_dim:
+                    rem = idx - q
+                    return ("v", rem // d_dim, rem % d_dim)
+                rem = idx - q - q * d_dim
+                return ("mu", rem // d_dim, rem % d_dim)
+
+            def _dc_dphi(kind, qi, pi):
+                if kind == "v":
+                    return -2.0 * (np.pi**2) * (d[:, pi : pi + 1] ** 2) * c_mat[:, qi : qi + 1]
+                # kind == "mu"
+                p_excl = self._prod_except(g_mat[:, qi, :], {pi})
+                return -2.0 * np.pi * d[:, pi : pi + 1] * h_mat[:, qi, pi : pi + 1] * p_excl
+
+            k1, q1, p1 = _decode(grad_ind)
+            if hess_ind is None:
+                if k1 == "w":
+                    return (c_mat[:, q1 : q1 + 1] - r) / w_sum
+                return w_norm[q1] * _dc_dphi(k1, q1, p1)
+
+            k2, q2, p2 = _decode(hess_ind)
+            if k1 == "w" and k2 == "w":
+                return (2.0 * r - c_mat[:, q1 : q1 + 1] - c_mat[:, q2 : q2 + 1]) / (w_sum**2)
+            if k1 == "w" and k2 != "w":
+                delta = 1.0 if q1 == q2 else 0.0
+                return ((delta - w_norm[q2]) / w_sum) * _dc_dphi(k2, q2, p2)
+            if k1 != "w" and k2 == "w":
+                delta = 1.0 if q1 == q2 else 0.0
+                return ((delta - w_norm[q1]) / w_sum) * _dc_dphi(k1, q1, p1)
+
+            # Both are inner parameters (v or mu)
+            if q1 != q2:
+                return np.zeros((n_rows, 1), dtype=float)
+            if k1 == "v" and k2 == "v":
+                d2c = (
+                    4.0
+                    * (np.pi**4)
+                    * (d[:, p1 : p1 + 1] ** 2)
+                    * (d[:, p2 : p2 + 1] ** 2)
+                    * c_mat[:, q1 : q1 + 1]
+                )
+                return w_norm[q1] * d2c
+            if k1 == "v" and k2 == "mu":
+                p_excl = self._prod_except(g_mat[:, q1, :], {p2})
+                d2c = (
+                    4.0
+                    * (np.pi**3)
+                    * (d[:, p1 : p1 + 1] ** 2)
+                    * d[:, p2 : p2 + 1]
+                    * h_mat[:, q1, p2 : p2 + 1]
+                    * p_excl
+                )
+                return w_norm[q1] * d2c
+            if k1 == "mu" and k2 == "v":
+                p_excl = self._prod_except(g_mat[:, q1, :], {p1})
+                d2c = (
+                    4.0
+                    * (np.pi**3)
+                    * (d[:, p2 : p2 + 1] ** 2)
+                    * d[:, p1 : p1 + 1]
+                    * h_mat[:, q1, p1 : p1 + 1]
+                    * p_excl
+                )
+                return w_norm[q1] * d2c
+            # Both are mu
+            if p1 == p2:
+                d2c = -4.0 * (np.pi**2) * (d[:, p1 : p1 + 1] ** 2) * c_mat[:, q1 : q1 + 1]
+            else:
+                p_excl = self._prod_except(g_mat[:, q1, :], {p1, p2})
+                d2c = (
+                    4.0
+                    * (np.pi**2)
+                    * d[:, p1 : p1 + 1]
+                    * d[:, p2 : p2 + 1]
+                    * h_mat[:, q1, p1 : p1 + 1]
+                    * h_mat[:, q1, p2 : p2 + 1]
+                    * p_excl
+                )
+            return w_norm[q1] * d2c
+
+        if derivative_params is not None:
+            dx = np.atleast_2d(np.asarray(derivative_params["dx"], dtype=float))
+            dx3 = dx[:, None, :]
+            exp_x = np.exp(-2.0 * (np.pi**2) * (dx3**2) * v[None, :, :])
+            cos_x = np.cos(2.0 * np.pi * dx3 * mu[None, :, :])
+            sin_x = np.sin(2.0 * np.pi * dx3 * mu[None, :, :])
+            g_x = exp_x * cos_x
+            dg_x = (
+                -4.0 * (np.pi**2) * dx3 * v[None, :, :] * cos_x
+                - 2.0 * np.pi * mu[None, :, :] * sin_x
+            ) * exp_x
+
+            dr = np.zeros((n_rows, d_dim), dtype=float)
+            for qi in range(q):
+                for p in range(d_dim):
+                    p_excl = self._prod_except(g_x[:, qi, :], {p})
+                    dr[:, p : p + 1] += w_norm[qi] * dg_x[:, qi, p : p + 1] * p_excl
+            return r, dr
+
+        return r
+
+
 class SquarSinExp(Kernel):
     def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
         theta = self.theta
