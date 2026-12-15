@@ -1,5 +1,7 @@
 """Unit tests for SquarExp, RatQuad, and SpectralMixture correlation kernels."""
 
+import copy
+import pickle
 import unittest
 
 import numpy as np
@@ -163,7 +165,8 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
             poly="linear",
             hyper_opt="Cobyla",
             n_start=1,
-            nugget=1e-6,
+            nugget=1e-5,
+            seed=42,
             print_global=False,
         )
         sm_obj = KRG(
@@ -171,7 +174,8 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
             poly="linear",
             hyper_opt="Cobyla",
             n_start=1,
-            nugget=1e-6,
+            nugget=1e-5,
+            seed=42,
             print_global=False,
         )
         sm_builtin.set_training_values(X, y)
@@ -179,20 +183,80 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
         sm_builtin.train()
         sm_obj.train()
 
-        # Lock identical hyperparameters to verify exact mathematical equivalence
-        th = np.asarray(sm_builtin.optimal_theta, dtype=float).ravel()
-        sm_obj.corr.theta = th
-        # Re-evaluate correlation at identical theta and compare values directly
-        d_raw = np.abs(X[:, None, :] - X[None, :, :]).reshape(-1, 2)
-        r_ref = np.exp(-np.sum(th.reshape(1, 2) * (d_raw**2), axis=1, keepdims=True))
-        np.testing.assert_allclose(sm_obj.corr(d_raw), r_ref, atol=1e-12)
-        # Trained predictions on the same 2D problem should closely match
+        # 1. Exact likelihood equality at identical hyperparameters inside SMT's evaluator
+        th_check = np.array([0.4, 0.9])
+        rlf_builtin, _ = sm_builtin._likelihood_evaluator.evaluate(th_check)
+        rlf_obj, _ = sm_obj._likelihood_evaluator.evaluate(th_check)
+        self.assertAlmostEqual(float(rlf_obj), float(rlf_builtin), places=11)
+
+        # Restore optimal parameters and verify end-to-end trained equivalence
+        sm_builtin._likelihood_evaluator.evaluate(sm_builtin.optimal_theta)
+        sm_obj._likelihood_evaluator.evaluate(sm_obj.optimal_theta)
+        np.testing.assert_allclose(
+            sm_obj.optimal_theta, sm_builtin.optimal_theta, rtol=1e-2, atol=1e-2
+        )
+        self.assertAlmostEqual(
+            float(np.asarray(sm_obj.optimal_rlf_value).ravel()[0]),
+            float(np.asarray(sm_builtin.optimal_rlf_value).ravel()[0]),
+            places=3,
+        )
         np.testing.assert_allclose(
             sm_obj.predict_values(xq),
             sm_builtin.predict_values(xq),
             rtol=1e-2,
             atol=1e-2,
         )
+        for kx in range(2):
+            np.testing.assert_allclose(
+                sm_obj.predict_derivatives(xq, kx),
+                sm_builtin.predict_derivatives(xq, kx),
+                rtol=1e-2,
+                atol=1e-2,
+            )
+
+    def test_deepcopy_and_pickle_roundtrip(self):
+        xt = np.linspace(-2.5, 2.5, 14).reshape(-1, 1)
+        yt = np.sinc(xt).ravel()
+        xq = np.array([[-1.2], [0.3], [1.8]])
+
+        kernels = [
+            SquarExp([0.6]),
+            RatQuad([1.4, 0.7]),
+            SpectralMixture([0.8, 0.05, 0.09, 0.6, 1.3], n_components=2, n_dims=1),
+        ]
+        for kern in kernels:
+            # Direct kernel deepcopy and pickle round-trip
+            k_copy = copy.deepcopy(kern)
+            k_pkl = pickle.loads(pickle.dumps(kern))
+            np.testing.assert_allclose(k_copy(self.D1), kern(self.D1), atol=1e-12)
+            np.testing.assert_allclose(k_pkl(self.D1), kern(self.D1), atol=1e-12)
+            if isinstance(kern, SpectralMixture):
+                self.assertEqual(k_copy.n_components, kern.n_components)
+                self.assertEqual(k_copy.n_dims, kern.n_dims)
+                self.assertEqual(k_pkl.n_components, kern.n_components)
+                self.assertEqual(k_pkl.n_dims, kern.n_dims)
+                np.testing.assert_allclose(
+                    k_pkl.normalized_weights, kern.normalized_weights, atol=1e-12
+                )
+
+            # Trained KRG pickle round-trip
+            sm = KRG(
+                corr=copy.deepcopy(kern),
+                poly="constant",
+                hyper_opt="Cobyla",
+                n_start=1,
+                nugget=1e-5,
+                print_global=False,
+            )
+            sm.set_training_values(xt, yt)
+            sm.train()
+            sm_pkl = pickle.loads(pickle.dumps(sm))
+            np.testing.assert_allclose(
+                sm_pkl.predict_values(xq), sm.predict_values(xq), atol=1e-12
+            )
+            np.testing.assert_allclose(
+                sm_pkl.predict_variances(xq), sm.predict_variances(xq), atol=1e-12
+            )
 
     def test_chunked_large_evaluation_consistency(self):
         # Verify N > 10_000 chunk boundary produces exact values & derivatives
@@ -205,7 +269,6 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
             n_dims=2,
         )
         r_all, dr_all = sm_k(d, derivative_params={"dx": dx})
-        # Compare boundary rows spanning chunk 1 -> chunk 2 against single-chunk call
         sl = slice(9995, 10010)
         r_ref, dr_ref = sm_k(d[sl], derivative_params={"dx": dx[sl]})
         np.testing.assert_allclose(r_all[sl], r_ref, atol=1e-12)
@@ -238,31 +301,41 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
                 self.assertEqual(yp.shape, (3, 1))
                 self.assertTrue(np.all(np.isfinite(yp)))
 
-                eps = 1e-6
+                eps = 1e-5
                 dy_ana = sm.predict_derivatives(xq, 0)
                 dy_fd = (sm.predict_values(xq + eps) - sm.predict_values(xq - eps)) / (
                     2.0 * eps
                 )
                 np.testing.assert_allclose(dy_ana, dy_fd, rtol=1e-4, atol=1e-4)
 
-        # Composition with existing SMT Sum / Product operators inside KRG
-        k_comp = (
+        # Composition with SMT Sum / Product operators including SpectralMixture, SquarExp & RatQuad
+        k_comp_1 = (
             SquarExp([0.5]) * SquarSinExp([0.8, 1.5])
             + RatQuad([1.0, 1.0])
             + Matern32([0.5])
         )
-        sm_c = KRG(
-            corr=k_comp,
-            poly="linear",
-            hyper_opt="Cobyla",
-            n_start=2,
-            nugget=1e-5,
-            print_global=False,
-        )
-        sm_c.set_training_values(xt, yt)
-        sm_c.train()
-        self.assertEqual(sm_c.predict_values(xq).shape, (3, 1))
-        self.assertTrue(np.all(np.isfinite(sm_c.predict_values(xq))))
+        k_comp_sm = SpectralMixture(
+            [0.7, 0.05, 0.08, 0.6, 1.2], n_components=2, n_dims=1
+        ) * SquarExp([0.5]) + RatQuad([1.0, 1.0])
+        for k_comp, expected_n_theta in ((k_comp_1, 6), (k_comp_sm, 8)):
+            sm_c = KRG(
+                corr=k_comp,
+                poly="linear",
+                hyper_opt="Cobyla",
+                n_start=2,
+                nugget=1e-5,
+                print_global=False,
+            )
+            sm_c.set_training_values(xt, yt)
+            sm_c.train()
+            self.assertEqual(len(sm_c.optimal_theta), expected_n_theta)
+            # Verify KRG's Sum normalization yields unit correlation at d = 0
+            self.assertAlmostEqual(
+                float(sm_c.corr(np.zeros((1, 1)))[0, 0]), 1.0, places=12
+            )
+            yp_c = sm_c.predict_values(xq)
+            self.assertEqual(yp_c.shape, (3, 1))
+            self.assertTrue(np.all(np.isfinite(yp_c)))
 
         # 2D predict_derivatives check for SquarExp, RatQuad, and SpectralMixture
         X2 = rng.uniform(0.0, 2.0, size=(20, 2))
@@ -283,7 +356,7 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
             )
             sm2.set_training_values(X2, y2)
             sm2.train()
-            eps = 1e-6
+            eps = 1e-5
             for kx in range(2):
                 dx_step = np.zeros_like(xq2)
                 dx_step[:, kx] = eps
@@ -307,8 +380,9 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
             float(sm_k.theta[3]), expected_mu, delta=0.05 * expected_mu
         )
 
-        # 2. Regular Cartesian grid with duplicate x1/x2 coordinates (must not crash in np.interp)
-        g1, g2 = np.meshgrid(np.linspace(0.0, 5.0, 10), np.linspace(0.0, 4.0, 10))
+        # 2. Well-sampled 2D Cartesian grid (16x16 on [0,4]^2, Nyquist = 1.875 > 1.0)
+        #    verifying duplicate-abscissa aggregation AND frequency recovery on both axes
+        g1, g2 = np.meshgrid(np.linspace(0.0, 4.0, 16), np.linspace(0.0, 4.0, 16))
         X_grid = np.column_stack([g1.ravel(), g2.ravel()])
         y_grid = np.sin(2.0 * np.pi * X_grid[:, 0]) + 0.5 * np.cos(
             2.0 * np.pi * X_grid[:, 1]
@@ -316,6 +390,11 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
         sm_grid = SpectralMixture.from_periodogram(X_grid, y_grid, n_components=2)
         self.assertEqual(sm_grid.n_dims, 2)
         self.assertEqual(sm_grid.theta.size, 9)  # (2-1) + 2*2*2
+        # theta layout: [w_2, v_{1,0}, v_{1,1}, v_{2,0}, v_{2,1}, mu_{1,0}, mu_{1,1}, mu_{2,0}, mu_{2,1}]
+        exp_mu0 = 1.0 * float(np.std(X_grid[:, 0], ddof=1))
+        exp_mu1 = 1.0 * float(np.std(X_grid[:, 1], ddof=1))
+        self.assertAlmostEqual(float(sm_grid.theta[5]), exp_mu0, delta=0.1 * exp_mu0)
+        self.assertAlmostEqual(float(sm_grid.theta[6]), exp_mu1, delta=0.1 * exp_mu1)
 
         # 3. Validation errors including mismatched n_dims vs lag columns
         with self.assertRaises(ValueError):

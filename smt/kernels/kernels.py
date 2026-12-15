@@ -153,7 +153,14 @@ class RatQuad(Kernel):
     Computes:
         ``r(d) = prod_{p=1}^D (1 + d_p^2 / (2 * alpha_p * scale_p))^(-alpha_p)``
     with ``theta = [alpha_1, ..., alpha_D, scale_1, ..., scale_D]`` (length ``2 * D``).
-    In 1D, this matches ``(1 + d^2 / (2 * alpha * scale))^(-alpha)``.
+    In 1D, this matches ``(1 + d^2 / (2 * alpha * scale))^(-alpha)``
+    (Gonel, Saves & Morlier, AeroBest 2025, arXiv:2507.09694).
+
+    Notes
+    -----
+    In ``KRG``, ``theta_bounds`` applies uniformly to both shape parameters ``alpha``
+    and length-scale factors ``scale``; widen ``theta_bounds`` if larger ``alpha``
+    (approaching ``SquarExp``) or very small scales are needed.
     """
 
     def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
@@ -255,8 +262,10 @@ class SpectralMixture(Kernel):
     Notes
     -----
     The marginal likelihood of spectral kernels is typically multimodal; using multi-start
-    optimization (e.g., ``n_start >= 5`` in ``KRG``) and verifying that ``theta_bounds``
-    covers the expected standardized frequencies ``mu`` is recommended.
+    optimization (e.g., ``n_start >= 5`` in ``KRG``) is recommended. Because ``KRG`` shares
+    a single ``theta_bounds`` interval across relative weights ``w``, spectral variances ``v``,
+    and standardized frequencies ``mu``, ensure ``theta_bounds`` spans the expected
+    standardized frequencies (e.g., ``mu > 20`` for long high-frequency series).
     """
 
     def __init__(self, theta, n_components=None, n_dims=1):
@@ -390,6 +399,18 @@ class SpectralMixture(Kernel):
             if col not in skip_cols:
                 out *= mat[..., col : col + 1]
         return out
+
+    @staticmethod
+    def _all_prod_except(mat):
+        """Compute leave-one-out products along the last axis in O(D) via prefix/suffix scans."""
+        d_dim = mat.shape[-1]
+        if d_dim == 1:
+            return np.ones_like(mat)
+        prefix = np.ones_like(mat)
+        prefix[..., 1:] = np.cumprod(mat[..., :-1], axis=-1)
+        suffix = np.ones_like(mat)
+        suffix[..., :-1] = np.cumprod(mat[..., :0:-1], axis=-1)[..., ::-1]
+        return prefix * suffix
 
     def _decode_param(self, idx, d_dim):
         q = self.n_components
@@ -556,14 +577,11 @@ class SpectralMixture(Kernel):
                         - 2.0 * np.pi * mu[None, :, :] * sin_x
                     ) * exp_x
 
-                    # Vectorized leave-one-dimension-out product across Q components
-                    dr_blk = np.zeros((end - start, d_dim), dtype=float)
-                    for p in range(d_dim):
-                        p_excl = self._prod_except(g_x, {p})[:, :, 0]
-                        dr_blk[:, p] = np.sum(
-                            w_norm[None, :] * dg_x[:, :, p] * p_excl, axis=1
-                        )
-                    dr[start:end] = dr_blk
+                    # O(D) vectorized leave-one-dimension-out product across Q components
+                    p_excl = self._all_prod_except(g_x)
+                    dr[start:end] = np.sum(
+                        w_norm[None, :, None] * dg_x * p_excl, axis=1
+                    )
 
         if dr is not None:
             return out, dr
