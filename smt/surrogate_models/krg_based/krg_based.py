@@ -19,11 +19,11 @@ from smt.kernels import (
     Kernel,
     Matern32,
     Matern52,
+    NormalizedKernel,
     Operator,
     PowExp,
     SquarSinExp,
 )
-from smt.kernels.kernels import _Constant
 from smt.sampling_methods import LHS
 from smt.surrogate_models.krg_based.distances import (
     constant,
@@ -249,9 +249,7 @@ class KrgBased(SurrogateModel):
         # initialize kernel or link model with user defined kernel
         if isinstance(self.options["corr"], Kernel):
             if isinstance(self.options["corr"], Operator):
-                self.corr = self.options["corr"] * _Constant(
-                    1 / (self.options["corr"].nbaddition + 1)
-                )
+                self.corr = NormalizedKernel(self.options["corr"])
             else:
                 self.corr = self.options["corr"]
             self._theta0 = self.corr.theta

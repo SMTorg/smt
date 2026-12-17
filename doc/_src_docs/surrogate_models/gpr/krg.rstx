@@ -62,43 +62,43 @@ All SMT kriging implementations work with only one-dimensional output (ie output
 
 More details about the Kriging approach could be found in [1]_.
 
-Composable kernel objects (``smt.kernels``)
--------------------------------------------
+Kernel composition and additive/interaction kernels (``smt.kernels``)
+---------------------------------------------------------------------
 
-In addition to string identifiers, ``KRG(corr=...)`` accepts composable ``Kernel`` objects from ``smt.kernels`` (including ``SquarExp``, ``RatQuad``, ``SpectralMixture``, ``Matern32``, ``Matern52``, ``PowExp``, and ``SquarSinExp``) combined with ``+`` and ``*`` [3]_.
+``KRG(corr=...)`` supports arbitrary additive and multiplicative ``Operator`` expressions built from ``smt.kernels`` objects (using ``+`` and ``*``). ``Operator`` expressions passed to ``KRG(corr=...)`` are automatically wrapped in ``NormalizedKernel`` so that the correlation function satisfies :math:`R(0) = 1` and :math:`R(d) \in [-1, 1]` with exact quotient-rule gradients, Hessians, and spatial derivatives:
 
-* ``SquarExp(theta)`` implements the squared-exponential correlation function directly on absolute componentwise lags :math:`d = |{\bf x} - {\bf x}'|`.
-* ``RatQuad(theta)`` implements the product Rational Quadratic kernel :math:`\prod_{p=1}^{D} (1 + d_p^2 / (2 \alpha_p s_p))^{-\alpha_p}` with ``theta = [alpha_1..alpha_D, s_1..s_D]``.
-* ``SpectralMixture(theta, n_components, n_dims)`` implements the normalized Bochner tensor-product spectral mixture kernel [4]_ with ``w_1 = 1`` fixed for identifiability (``(Q - 1) + 2 Q D`` parameters) and ``SpectralMixture.from_periodogram(X, y, n_components)`` for FFT initialization. Because ``theta_bounds`` is shared across weights, spectral variances, and standardized frequencies, adjust ``theta_bounds``, use multi-start optimization (e.g., ``n_start >= 5``), and add a small ``nugget`` (e.g., ``1e-6``) for nearly pure periodic or multimodal series.
+* ``NormalizedKernel(corr)`` rescales any positive-at-zero composite kernel via :math:`R(d) = \mathrm{corr}(d) / \mathrm{corr}(0)`, caching :math:`\mathrm{corr}(0)` while :math:`\theta` is unchanged.
+* ``WeightedSum(branches, weights=None)`` forms an identifiable convex combination :math:`R(d) = (B_1(d) + \sum_{j=2}^{M} w_j B_j(d)) / (1 + \sum_{j=2}^{M} w_j)` with ``w_1 = 1`` fixed (``M - 1`` free weight ratios jointly optimized with branch hyperparameters). Additive or constant-scaled operator branches are automatically wrapped in ``NormalizedKernel`` so that :math:`B_j(0) = 1`; custom leaf ``Kernel`` subclasses must satisfy :math:`B_j(0) = 1`.
+* ``DimKernel(base_kernel, dims)`` restricts a kernel to selected input coordinates.
+* ``ANOVAKernel(n_dims, max_order=2, base_factory=None, weights=None)`` constructs a renormalized additive/interaction kernel combining coordinate-sliced main effects and product interactions up to ``max_order``, inspired by additive/ANOVA decompositions [3]_. Unlike orthogonal ANOVA kernels or shared-lengthscale :math:`\prod_p (1 + k_p)` constructions, each branch owns independent hyperparameters and no orthogonality constraint is enforced. Consequently, the parameter count grows as :math:`O(D^{\text{max\_order}})` (e.g., 14 for :math:`D=3`, 39 for :math:`D=5`, 154 for :math:`D=10` with ``max_order=2`` and 1-parameter base kernels); for higher dimensions (:math:`D \gtrsim 8`), prefer ``max_order=1`` (purely additive, :math:`2D - 1` parameters) or a sparse ``WeightedSum`` of selected ``DimKernel`` interactions.
 
 .. code-block:: python
 
    import numpy as np
-   from smt.kernels import RatQuad, SpectralMixture, SquarExp
+   from smt.kernels import ANOVAKernel, DimKernel, Matern32, Matern52, WeightedSum
    from smt.surrogate_models import KRG
 
-   xt = np.linspace(0.0, 4.0, 60).reshape(-1, 1)
-   yt = np.sin(2.0 * np.pi * 0.9 * xt).ravel() + 0.5 * np.sin(2.0 * np.pi * 2.1 * xt).ravel()
-   xe = np.linspace(4.0, 5.5, 40).reshape(-1, 1)
-   ye = np.sin(2.0 * np.pi * 0.9 * xe).ravel() + 0.5 * np.sin(2.0 * np.pi * 2.1 * xe).ravel()
+   rng = np.random.default_rng(0)
+   xt = rng.uniform(-np.pi, np.pi, size=(40, 3))
+   yt = np.sin(xt[:, 0]) + 7.0 * np.sin(xt[:, 1]) ** 2 + 0.1 * xt[:, 2] ** 4 * np.sin(xt[:, 0])
+   xe = rng.uniform(-np.pi, np.pi, size=(200, 3))
+   ye = np.sin(xe[:, 0]) + 7.0 * np.sin(xe[:, 1]) ** 2 + 0.1 * xe[:, 2] ** 4 * np.sin(xe[:, 0])
 
-   # Spectral Mixture initialized from the FFT periodogram (extrapolation RMSE ~0.001 vs ~0.77 for squar_exp)
-   k_sm = SpectralMixture.from_periodogram(xt, yt, n_components=2)
-   sm = KRG(corr=k_sm, poly="constant", n_start=5, nugget=1e-6, seed=42, print_global=False)
-   sm.set_training_values(xt, yt)
-   sm.train()
-   rmse_sm = np.sqrt(np.mean((sm.predict_values(xe).ravel() - ye) ** 2))
+   # Additive + pairwise interaction kernel (3D Ishigami: RMSE ~1.03 vs ~2.96 for matern52)
+   sm_anova = KRG(corr=ANOVAKernel(n_dims=3, max_order=2), poly="constant", n_start=2, seed=42, print_global=False)
+   sm_anova.set_training_values(xt, yt)
+   sm_anova.train()
+   rmse_anova = np.sqrt(np.mean((sm_anova.predict_values(xe).ravel() - ye) ** 2))
 
-   sm_se = KRG(corr="squar_exp", poly="constant", n_start=5, nugget=1e-6, seed=42, print_global=False)
-   sm_se.set_training_values(xt, yt)
-   sm_se.train()
-   rmse_se = np.sqrt(np.mean((sm_se.predict_values(xe).ravel() - ye) ** 2))
+   sm_std = KRG(corr="matern52", poly="constant", n_start=2, seed=42, print_global=False)
+   sm_std.set_training_values(xt, yt)
+   sm_std.train()
+   rmse_std = np.sqrt(np.mean((sm_std.predict_values(xe).ravel() - ye) ** 2))
 
-   # Composite kernel combining SquarExp and RatQuad
-   k_comp = SquarExp([0.5]) + RatQuad([1.0, 1.0])
-   sm_comp = KRG(corr=k_comp, poly="linear", n_start=5, nugget=1e-6, seed=42, print_global=False)
-   sm_comp.set_training_values(xt, yt)
-   sm_comp.train()
+   # Sparse custom weighted combination of selected coordinate-sliced interactions
+   k_custom = WeightedSum(
+       [DimKernel(Matern32([0.5]), 0) * DimKernel(Matern52([0.5]), 2), DimKernel(Matern52([0.5]), 1)]
+   )
 
 Kriging with categorical or integer variables 
 ---------------------------------------------
@@ -125,9 +125,7 @@ Implementation Note: Mixed variables handling is available for all Kriging model
 
 .. [2] E. C. Garrido-Merchan and D. Hernandez-Lobato, Dealing with categorical and integer-valued variables in Bayesian Optimization with Gaussian processes, Neurocomputing 380 (2020) 20-–35.
 
-.. [3] N. Gonel, P. Saves, and J. Morlier, Frequency-aware Surrogate Modeling With SMT Kernels For Advanced Data Forecasting, ECCOMAS AeroBest 2025, arXiv:2507.09694.
-
-.. [4] A. G. Wilson and R. P. Adams, Gaussian Process Kernels for Pattern Discovery and Extrapolation, Proceedings of the 30th International Conference on Machine Learning (ICML), PMLR 28 (2013) 1067--1075.
+.. [3] N. Durrande, D. Ginsbourger, and O. Roustant, Additive Covariance Kernels for High-Dimensional Gaussian Process Modeling, Annales de la Faculte des Sciences de Toulouse : Mathematiques 21 (3) (2012) 481--499.
 
 Usage
 -----
