@@ -4,7 +4,7 @@ Author: Dr. John T. Hwang <hwangjt@umich.edu>, Paul Saves <paul.saves@ird.fr>
 This package is distributed under New BSD license.
 """
 
-from numbers import Integral
+from numbers import Integral, Real
 
 import numpy as np
 import scipy.sparse
@@ -37,6 +37,44 @@ def _normalize_spline_type(spline_type):
     raise ValueError(
         f"Unsupported spline_type: {spline_type!r}. Expected 'B-Spline' or 'Cubic_Hermite_Spline'."
     )
+
+
+def _normalize_per_dim_option(name, value, nx, *, integer_only=False):
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must not be a boolean, got {value!r}.")
+    if isinstance(value, (Integral, Real)):
+        if integer_only and not isinstance(value, Integral):
+            raise ValueError(
+                f"{name} must be an integer or 1D sequence of integers, got {value!r}."
+            )
+        if not integer_only and not np.isfinite(float(value)):
+            raise ValueError(f"{name} must be finite, got {value!r}.")
+        dtype = int if integer_only else np.float64
+        return np.full(nx, value, dtype=dtype)
+
+    if isinstance(value, (list, tuple)) and any(
+        isinstance(v, (bool, np.bool_)) for v in value
+    ):
+        raise ValueError(f"{name} must not contain booleans, got {value!r}.")
+
+    arr = np.asarray(value)
+    if arr.ndim != 1 or arr.shape[0] != nx:
+        raise ValueError(
+            f"{name} must be a scalar or a 1D sequence of length nx={nx}, "
+            f"got shape {arr.shape}."
+        )
+    if arr.dtype == np.bool_:
+        raise ValueError(f"{name} must not contain booleans, got {value!r}.")
+    if integer_only:
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(f"{name} must contain integers, got dtype {arr.dtype}.")
+        return arr.astype(int, copy=False)
+    if not np.issubdtype(arr.dtype, np.number):
+        raise ValueError(f"{name} must contain real numbers, got dtype {arr.dtype}.")
+    arr_f = arr.astype(np.float64, copy=False)
+    if not np.all(np.isfinite(arr_f)):
+        raise ValueError(f"{name} must contain finite values, got {arr_f.tolist()}.")
+    return arr_f
 
 
 class RMTS(SurrogateModel):
@@ -209,10 +247,36 @@ class RMTS(SurrogateModel):
         st = _normalize_spline_type(options["spline_type"])
 
         if st == "B-Spline":
-            for name in ["smoothness", "num_ctrl_pts", "order"]:
-                if isinstance(options[name], (int, float)):
-                    options[name] = [options[name]] * nx
-                options[name] = np.atleast_1d(options[name])
+            smooth_arr = _normalize_per_dim_option(
+                "smoothness", options["smoothness"], nx
+            )
+            ctrl_arr = _normalize_per_dim_option(
+                "num_ctrl_pts", options["num_ctrl_pts"], nx, integer_only=True
+            )
+            order_arr = _normalize_per_dim_option(
+                "order", options["order"], nx, integer_only=True
+            )
+
+            if np.any(smooth_arr < 0.0):
+                raise ValueError(
+                    "smoothness must be >= 0 in every dimension, "
+                    f"got smoothness={smooth_arr.tolist()}."
+                )
+            if np.any(order_arr < 1):
+                raise ValueError(
+                    "B-Spline requires order >= 1 in every dimension, "
+                    f"got order={order_arr.tolist()}."
+                )
+            if np.any(ctrl_arr < order_arr):
+                raise ValueError(
+                    "B-Spline requires num_ctrl_pts >= order in every dimension, "
+                    f"got num_ctrl_pts={ctrl_arr.tolist()} and "
+                    f"order={order_arr.tolist()}."
+                )
+
+            options["smoothness"] = smooth_arr
+            options["num_ctrl_pts"] = ctrl_arr
+            options["order"] = order_arr
 
             self.printer.max_print_depth = options["max_print_depth"]
 
@@ -249,10 +313,26 @@ class RMTS(SurrogateModel):
                 for k in self._backend.knots_list
             ]
         else:
-            for name in ["smoothness", "num_elements"]:
-                if isinstance(options[name], (int, float)):
-                    options[name] = [options[name]] * nx
-                options[name] = np.atleast_1d(options[name])
+            smooth_arr = _normalize_per_dim_option(
+                "smoothness", options["smoothness"], nx
+            )
+            elem_arr = _normalize_per_dim_option(
+                "num_elements", options["num_elements"], nx, integer_only=True
+            )
+
+            if np.any(smooth_arr < 0.0):
+                raise ValueError(
+                    "smoothness must be >= 0 in every dimension, "
+                    f"got smoothness={smooth_arr.tolist()}."
+                )
+            if np.any(elem_arr < 1):
+                raise ValueError(
+                    "Cubic_Hermite_Spline requires num_elements >= 1 in every dimension, "
+                    f"got num_elements={elem_arr.tolist()}."
+                )
+
+            options["smoothness"] = smooth_arr
+            options["num_elements"] = elem_arr
 
             self.printer.max_print_depth = options["max_print_depth"]
 

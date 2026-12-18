@@ -9,6 +9,10 @@ from .kernels import (
     Operator,
     Sum,
     Product,
+    NormalizedKernel,
+    WeightedSum,
+    DimKernel,
+    ANOVAKernel,
 )
 
 __all__ = [
@@ -22,4 +26,8 @@ __all__ = [
     "Operator",
     "Sum",
     "Product",
+    "NormalizedKernel",
+    "WeightedSum",
+    "DimKernel",
+    "ANOVAKernel",
 ]
