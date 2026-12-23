@@ -48,8 +48,10 @@ class FullFactorial(ScaledSamplingMethod):
         if self.options["weights"] is None:
             weights = np.ones(nx) / nx
         else:
-            weights = np.atleast_1d(self.options["weights"])
-            weights /= np.sum(weights)
+            # Work on a float copy: integer weights cannot be normalized in place
+            # and the array given by the user must not be modified
+            weights = np.array(self.options["weights"], dtype=float, ndmin=1)
+            weights = weights / np.sum(weights)
 
         num_list = np.ones(nx, int)
         while np.prod(num_list) < nt:
