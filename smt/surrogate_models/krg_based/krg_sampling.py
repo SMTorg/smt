@@ -194,9 +194,8 @@ def evaluate_eigen_function(krg, X, eig_val, eig_vec, x_grid, weights_grid, M):
 
     X_cont = (X_ - krg.X_offset) / krg.X_scale
     X_grid_cont = (x_grid - krg.X_offset) / krg.X_scale
-    cross_d = (
-        np.tile(X_cont, (n_grid, 1)) - X_grid_cont.repeat(repeats=n_X, axis=0)
-    ) ** 2
+    cross_dx = np.tile(X_cont, (n_grid, 1)) - X_grid_cont.repeat(repeats=n_X, axis=0)
+    cross_d = krg._componentwise_distance(cross_dx)
     C = krg.optimal_par["sigma2"] * krg.corr(cross_d).reshape(n_grid, n_X)
 
     U = np.diagflat(np.sqrt(1 / eig_val[:M]))

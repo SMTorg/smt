@@ -3,6 +3,8 @@ import warnings
 
 import numpy as np
 
+from smt.utils.quadrature import gauss_legendre_grid
+
 
 class Kernel(metaclass=ABCMeta):
     def __init__(self, theta):
@@ -601,6 +603,605 @@ class SpectralMixture(Kernel):
 
                     # O(D) vectorized leave-one-dimension-out product across Q components
                     p_excl = self._all_prod_except(g_x)
+                    dr[start:end] = np.sum(
+                        w_norm[None, :, None] * dg_x * p_excl, axis=1
+                    )
+
+        if dr is not None:
+            return out, dr
+        return out
+
+
+def _sinc_rad_and_derivs(t):
+    """Evaluate s0(t) = sin(t)/t, s0'(t), and s0''(t) accurately including near t = 0."""
+    t = np.asarray(t, dtype=float)
+    small = np.abs(t) <= 1e-4
+    t_safe = np.where(small, 1.0, t)
+    sin_t = np.sin(t_safe)
+    cos_t = np.cos(t_safe)
+    t2 = t * t
+    t4 = t2 * t2
+
+    s0 = np.where(small, 1.0 - t2 / 6.0 + t4 / 120.0, sin_t / t_safe)
+    s1 = np.where(
+        small,
+        -t / 3.0 + (t * t2) / 30.0 - (t * t4) / 840.0,
+        (t_safe * cos_t - sin_t) / (t_safe * t_safe),
+    )
+    s2 = np.where(
+        small,
+        -1.0 / 3.0 + t2 / 10.0 - t4 / 168.0,
+        ((2.0 - t_safe * t_safe) * sin_t - 2.0 * t_safe * cos_t) / (t_safe**3),
+    )
+    return s0, s1, s2
+
+
+class Wendland(Kernel):
+    """Compactly supported radial Wendland correlation kernel (C^2 or C^4).
+
+    Computes the textbook positive-definite Wendland polynomial on the ARD
+    ellipsoidal radius ``u = sqrt(sum_{p=1}^D theta_p * d_p^2)`` with automatic
+    dimension-safe exponent (Wendland, 1995; Rasmussen & Williams, 2006, Sec. 4.2.4):
+
+    - ``smoothness=2`` (C^2, default): ``m = floor(D / 2) + 3``,
+      ``r(d) = (1 - u)_+^m * (m * u + 1)``
+    - ``smoothness=4`` (C^4): ``m = floor(D / 2) + 5``,
+      ``r(d) = (1 - u)_+^m * (((m^2 - 1) / 3) * u^2 + m * u + 1)``
+
+    Guaranteed strictly positive definite on ``R^D`` for every dimension ``D >= 1``,
+    with ``r(0) = 1``, ``r(d) in [0, 1]``, and exact zero support for ``u >= 1``.
+    """
+
+    def __init__(self, theta, smoothness=2):
+        if isinstance(smoothness, (bool, np.bool_)) or smoothness not in (2, 4):
+            raise ValueError(f"Wendland smoothness must be 2 or 4, got {smoothness!r}.")
+        self.smoothness = int(smoothness)
+        super().__init__(theta)
+
+    def __eq__(self, k):
+        return (
+            type(self) is type(k)
+            and self.smoothness == k.smoothness
+            and np.array_equal(self.theta, k.theta)
+        )
+
+    def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
+        d = np.atleast_2d(np.asarray(d, dtype=float))
+        n_rows, n_components = d.shape
+        theta = np.asarray(self.theta, dtype=float).ravel()
+        if theta.size != n_components:
+            raise ValueError(
+                f"Wendland theta length ({theta.size}) must equal input dimension ({n_components})."
+            )
+        if grad_ind is not None and not (0 <= grad_ind < n_components):
+            raise IndexError(
+                f"grad_ind={grad_ind} out of bounds for Wendland with {n_components} dimensions."
+            )
+        if hess_ind is not None and not (0 <= hess_ind < n_components):
+            raise IndexError(
+                f"hess_ind={hess_ind} out of bounds for Wendland with {n_components} dimensions."
+            )
+
+        theta_pos = np.maximum(theta, 0.0)
+        theta_r = theta_pos.reshape(1, n_components)
+        m = (n_components // 2) + (3 if self.smoothness == 2 else 5)
+
+        nb_limit = int(1e4)
+        out = np.zeros((n_rows, 1), dtype=float)
+        dr = (
+            np.zeros((n_rows, n_components), dtype=float)
+            if (derivative_params is not None and grad_ind is None)
+            else None
+        )
+        dx = (
+            np.atleast_2d(np.asarray(derivative_params["dx"], dtype=float))
+            if dr is not None
+            else None
+        )
+
+        for start in range(0, n_rows, nb_limit):
+            end = min(start + nb_limit, n_rows)
+            d_blk = d[start:end]
+            d_sq = d_blk**2
+            q = np.sum(theta_r * d_sq, axis=1)
+            u = np.sqrt(np.maximum(q, 0.0))
+            inside = u < 1.0
+            if not np.any(inside):
+                continue
+
+            u_in = u[inside]
+            om = 1.0 - u_in
+
+            if grad_ind is not None:
+                if hess_ind is None:
+                    if self.smoothness == 2:
+                        g_in = -float(m * (m + 1)) * (om ** (m - 1))
+                    else:
+                        g_in = (
+                            -float((m + 1) * (m + 2))
+                            / 3.0
+                            * (om ** (m - 1))
+                            * ((m - 1) * u_in + 1.0)
+                        )
+                    out[start:end][inside, 0] = 0.5 * d_sq[inside, grad_ind] * g_in
+                else:
+                    if self.smoothness == 2:
+                        nz = u_in > 0.0
+                        h_in = np.zeros_like(u_in)
+                        if np.any(nz):
+                            h_in[nz] = (
+                                float(m * (m + 1) * (m - 1))
+                                * (om[nz] ** (m - 2))
+                                / u_in[nz]
+                            )
+                    else:
+                        h_in = (
+                            float((m - 1) * m * (m + 1) * (m + 2))
+                            / 3.0
+                            * (om ** (m - 2))
+                        )
+                    out[start:end][inside, 0] = (
+                        0.25 * d_sq[inside, grad_ind] * d_sq[inside, hess_ind] * h_in
+                    )
+            else:
+                if self.smoothness == 2:
+                    r_in = (om**m) * (m * u_in + 1.0)
+                else:
+                    c2 = float(m * m - 1) / 3.0
+                    r_in = (om**m) * (c2 * (u_in**2) + m * u_in + 1.0)
+                out[start:end][inside, 0] = r_in
+
+                if dr is not None:
+                    if self.smoothness == 2:
+                        g_in = -float(m * (m + 1)) * (om ** (m - 1))
+                    else:
+                        g_in = (
+                            -float((m + 1) * (m + 2))
+                            / 3.0
+                            * (om ** (m - 1))
+                            * ((m - 1) * u_in + 1.0)
+                        )
+                    dr[start:end][inside] = g_in[:, None] * (
+                        theta_r * dx[start:end][inside]
+                    )
+
+        if dr is not None:
+            return out, dr
+        return out
+
+
+class Cosine(Kernel):
+    """Tensor-product single-frequency Cosine correlation kernel.
+
+    Computes ``r(d) = prod_{p=1}^D cos(2 * pi * theta_p * d_p)``, corresponding via
+    Bochner's theorem to a symmetric Dirac spectral measure at frequencies
+    ``+/- theta_p``. Guaranteed positive semidefinite for every dimension ``D >= 1``
+    with ``r(0) = 1`` and ``r(d) in [-1, 1]``. Composes cleanly with decay kernels
+    such as ``SquarExp``, ``Matern32``, ``Matern52``, ``RatQuad``, or ``Wendland``
+    via ``*`` to model damped oscillations.
+    """
+
+    def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
+        d = np.atleast_2d(np.asarray(d, dtype=float))
+        n_rows, n_components = d.shape
+        theta = np.asarray(self.theta, dtype=float).ravel()
+        if theta.size != n_components:
+            raise ValueError(
+                f"Cosine theta length ({theta.size}) must equal input dimension ({n_components})."
+            )
+        if grad_ind is not None and not (0 <= grad_ind < n_components):
+            raise IndexError(
+                f"grad_ind={grad_ind} out of bounds for Cosine with {n_components} dimensions."
+            )
+        if hess_ind is not None and not (0 <= hess_ind < n_components):
+            raise IndexError(
+                f"hess_ind={hess_ind} out of bounds for Cosine with {n_components} dimensions."
+            )
+
+        theta_r = theta.reshape(1, n_components)
+        two_pi = 2.0 * np.pi
+        nb_limit = int(1e4)
+        out = np.empty((n_rows, 1), dtype=float)
+        dr = (
+            np.empty((n_rows, n_components), dtype=float)
+            if (derivative_params is not None and grad_ind is None)
+            else None
+        )
+        dx = (
+            np.atleast_2d(np.asarray(derivative_params["dx"], dtype=float))
+            if dr is not None
+            else None
+        )
+
+        for start in range(0, n_rows, nb_limit):
+            end = min(start + nb_limit, n_rows)
+            d_blk = d[start:end]
+            arg = two_pi * d_blk * theta_r
+            cos_f = np.cos(arg)
+
+            if grad_ind is not None:
+                if hess_ind is None:
+                    p_excl = SpectralMixture._prod_except(cos_f, {grad_ind})
+                    out[start:end] = (
+                        -two_pi
+                        * d_blk[:, grad_ind : grad_ind + 1]
+                        * np.sin(arg[:, grad_ind : grad_ind + 1])
+                        * p_excl
+                    )
+                elif grad_ind == hess_ind:
+                    r_blk = np.prod(cos_f, axis=1, keepdims=True)
+                    out[start:end] = (
+                        -(two_pi**2) * (d_blk[:, grad_ind : grad_ind + 1] ** 2) * r_blk
+                    )
+                else:
+                    p_excl = SpectralMixture._prod_except(cos_f, {grad_ind, hess_ind})
+                    out[start:end] = (
+                        (two_pi**2)
+                        * d_blk[:, grad_ind : grad_ind + 1]
+                        * d_blk[:, hess_ind : hess_ind + 1]
+                        * np.sin(arg[:, grad_ind : grad_ind + 1])
+                        * np.sin(arg[:, hess_ind : hess_ind + 1])
+                        * p_excl
+                    )
+            else:
+                out[start:end] = np.prod(cos_f, axis=1, keepdims=True)
+                if dr is not None:
+                    dx_blk = dx[start:end]
+                    arg_x = two_pi * dx_blk * theta_r
+                    cos_x = np.cos(arg_x)
+                    dg_x = -two_pi * theta_r * np.sin(arg_x)
+                    p_excl = SpectralMixture._all_prod_except(cos_x)
+                    dr[start:end] = dg_x * p_excl
+
+        if dr is not None:
+            return out, dr
+        return out
+
+
+class Sinc(Kernel):
+    """Band-limited tensor-product Sinc correlation kernel.
+
+    Computes ``r(d) = prod_{p=1}^D sin(pi * theta_p * d_p) / (pi * theta_p * d_p)``
+    (with ``sinc(0) = 1``), corresponding via Bochner's theorem to a uniform boxcar
+    spectral density on ``[-theta_p / 2, theta_p / 2]`` in each dimension. Guaranteed
+    positive semidefinite for every dimension ``D >= 1`` with ``r(0) = 1`` and
+    ``r(d) in [-1, 1]``.
+    """
+
+    def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
+        d = np.atleast_2d(np.asarray(d, dtype=float))
+        n_rows, n_components = d.shape
+        theta = np.asarray(self.theta, dtype=float).ravel()
+        if theta.size != n_components:
+            raise ValueError(
+                f"Sinc theta length ({theta.size}) must equal input dimension ({n_components})."
+            )
+        if grad_ind is not None and not (0 <= grad_ind < n_components):
+            raise IndexError(
+                f"grad_ind={grad_ind} out of bounds for Sinc with {n_components} dimensions."
+            )
+        if hess_ind is not None and not (0 <= hess_ind < n_components):
+            raise IndexError(
+                f"hess_ind={hess_ind} out of bounds for Sinc with {n_components} dimensions."
+            )
+
+        theta_r = theta.reshape(1, n_components)
+        nb_limit = int(1e4)
+        out = np.empty((n_rows, 1), dtype=float)
+        dr = (
+            np.empty((n_rows, n_components), dtype=float)
+            if (derivative_params is not None and grad_ind is None)
+            else None
+        )
+        dx = (
+            np.atleast_2d(np.asarray(derivative_params["dx"], dtype=float))
+            if dr is not None
+            else None
+        )
+
+        for start in range(0, n_rows, nb_limit):
+            end = min(start + nb_limit, n_rows)
+            d_blk = d[start:end]
+            t = np.pi * d_blk * theta_r
+            s0, s1, s2 = _sinc_rad_and_derivs(t)
+
+            if grad_ind is not None:
+                if hess_ind is None:
+                    p_excl = SpectralMixture._prod_except(s0, {grad_ind})
+                    out[start:end] = (
+                        np.pi
+                        * d_blk[:, grad_ind : grad_ind + 1]
+                        * s1[:, grad_ind : grad_ind + 1]
+                        * p_excl
+                    )
+                elif grad_ind == hess_ind:
+                    p_excl = SpectralMixture._prod_except(s0, {grad_ind})
+                    out[start:end] = (
+                        (np.pi**2)
+                        * (d_blk[:, grad_ind : grad_ind + 1] ** 2)
+                        * s2[:, grad_ind : grad_ind + 1]
+                        * p_excl
+                    )
+                else:
+                    p_excl = SpectralMixture._prod_except(s0, {grad_ind, hess_ind})
+                    out[start:end] = (
+                        (np.pi**2)
+                        * d_blk[:, grad_ind : grad_ind + 1]
+                        * d_blk[:, hess_ind : hess_ind + 1]
+                        * s1[:, grad_ind : grad_ind + 1]
+                        * s1[:, hess_ind : hess_ind + 1]
+                        * p_excl
+                    )
+            else:
+                out[start:end] = np.prod(s0, axis=1, keepdims=True)
+                if dr is not None:
+                    dx_blk = dx[start:end]
+                    t_x = np.pi * dx_blk * theta_r
+                    s0_x, s1_x, _ = _sinc_rad_and_derivs(t_x)
+                    dg_x = np.pi * theta_r * s1_x
+                    p_excl = SpectralMixture._all_prod_except(s0_x)
+                    dr[start:end] = dg_x * p_excl
+
+        if dr is not None:
+            return out, dr
+        return out
+
+
+class BochnerKernel(Kernel):
+    """General stationary Bochner spectral-integral correlation kernel.
+
+    Evaluates a normalized discrete / quadrature Bochner representation of an
+    axis-symmetric non-negative spectral measure ``{(omega_m, w_m)}_{m=1}^M`` with
+    learnable ARD frequency-scaling hyperparameters ``theta`` (length ``D``):
+
+        ``r(d) = sum_{m=1}^M w_tilde_m * prod_{p=1}^D cos(2 * pi * theta_p * omega_{m,p} * d_p)``,
+
+    where ``w_tilde_m = w_m / sum_k w_k >= 0``. Guaranteed positive semidefinite
+    in every dimension ``D >= 1`` by Bochner's theorem, with ``r(0) = 1`` and
+    ``r(d) in [-1, 1]``.
+
+    Use :meth:`from_spectral_density` to construct a Gauss-Legendre quadrature
+    approximation directly from any non-negative spectral density ``S(omega)``
+    (e.g., Gaussian, Student-t / general Matern-nu, boxcar, von Karman, or
+    empirical periodograms).
+    """
+
+    def __init__(self, frequencies, weights, theta=None):
+        freq = np.asarray(frequencies, dtype=float)
+        if freq.ndim == 1:
+            freq = freq.reshape(-1, 1)
+        if freq.ndim != 2 or freq.shape[0] < 1 or freq.shape[1] < 1:
+            raise ValueError(
+                f"BochnerKernel frequencies must have shape (M, D) with M, D >= 1, got {freq.shape}."
+            )
+        if not np.all(np.isfinite(freq)):
+            raise ValueError("BochnerKernel frequencies must be finite.")
+
+        w = np.asarray(weights, dtype=float).ravel()
+        if w.size != freq.shape[0]:
+            raise ValueError(
+                f"BochnerKernel weights length ({w.size}) must match number of frequencies ({freq.shape[0]})."
+            )
+        if not np.all(np.isfinite(w)) or np.any(w < 0.0):
+            raise ValueError("BochnerKernel weights must be finite and non-negative.")
+        w_sum = float(np.sum(w))
+        if w_sum <= 0.0:
+            raise ValueError("BochnerKernel weights must have strictly positive sum.")
+
+        # Drop exact-zero weight nodes to save evaluation work
+        nz = w > 0.0
+        self.frequencies = np.ascontiguousarray(freq[nz], dtype=float)
+        self.weights = np.ascontiguousarray(w[nz], dtype=float)
+        self._w_norm = self.weights / float(np.sum(self.weights))
+        self.n_dims = int(self.frequencies.shape[1])
+
+        if theta is None:
+            theta_arr = np.ones(self.n_dims, dtype=float)
+        else:
+            theta_arr = np.asarray(theta, dtype=float).ravel()
+            if theta_arr.size != self.n_dims:
+                raise ValueError(
+                    f"BochnerKernel theta length ({theta_arr.size}) must equal n_dims ({self.n_dims})."
+                )
+        super().__init__(theta_arr)
+
+    @property
+    def normalized_weights(self):
+        """Return normalized quadrature spectral weights summing to 1."""
+        return self._w_norm.copy()
+
+    def __eq__(self, k):
+        return (
+            type(self) is type(k)
+            and np.array_equal(self.theta, k.theta)
+            and np.array_equal(self.frequencies, k.frequencies)
+            and np.array_equal(self.weights, k.weights)
+        )
+
+    @classmethod
+    def from_spectral_density(
+        cls, spectral_density, omega_max, n_quad=32, n_dims=1, theta=None
+    ):
+        """Build a BochnerKernel via Gauss-Legendre quadrature on ``[0, omega_max]^D``.
+
+        Parameters
+        ----------
+        spectral_density : callable
+            Non-negative spectral density ``S(omega)`` accepting an array of shape
+            ``(M, n_dims)`` (frequencies in cycles per unit input) and returning
+            an array of length ``M``.
+        omega_max : float or sequence of float
+            Upper frequency integration cutoff(s) ``> 0`` per dimension.
+        n_quad : int or sequence of int, optional
+            Number of Gauss-Legendre quadrature nodes per dimension (default ``32``).
+        n_dims : int, optional
+            Input dimensionality ``D`` (default ``1``).
+        theta : array-like, optional
+            Initial ARD frequency scaling vector of length ``D`` (defaults to ones).
+        """
+        if not callable(spectral_density):
+            raise TypeError("spectral_density must be callable.")
+        if isinstance(n_dims, (bool, np.bool_)) or int(n_dims) < 1:
+            raise ValueError(f"n_dims must be an integer >= 1, got {n_dims!r}.")
+        d_dim = int(n_dims)
+
+        if np.ndim(omega_max) == 0:
+            hi = np.full(d_dim, float(omega_max), dtype=float)
+        else:
+            hi = np.asarray(omega_max, dtype=float).ravel()
+            if hi.size != d_dim:
+                raise ValueError(
+                    f"omega_max must be a scalar or have length n_dims={d_dim}, got {hi.size}."
+                )
+        if not np.all(np.isfinite(hi)) or np.any(hi <= 0.0):
+            raise ValueError("omega_max must be finite and strictly positive.")
+
+        if np.ndim(n_quad) == 0:
+            if isinstance(n_quad, (bool, np.bool_)) or int(n_quad) < 1:
+                raise ValueError(f"n_quad must be >= 1, got {n_quad!r}.")
+            nq = [int(n_quad)] * d_dim
+        else:
+            nq_raw = list(n_quad)
+            if len(nq_raw) != d_dim or any(
+                isinstance(v, (bool, np.bool_)) or int(v) < 1 for v in nq_raw
+            ):
+                raise ValueError(
+                    f"n_quad must be an integer >= 1 or sequence of length {d_dim}."
+                )
+            nq = [int(v) for v in nq_raw]
+
+        total_nodes = int(np.prod(nq))
+        if total_nodes > 20000:
+            raise ValueError(
+                f"Tensor-product quadrature grid has {total_nodes} nodes (> 20000). "
+                "Reduce n_quad or construct BochnerKernel directly with QMC/Monte Carlo frequencies."
+            )
+
+        if len(set(nq)) == 1:
+            bounds = np.vstack([np.zeros(d_dim, dtype=float), hi])
+            freqs, raw_w = gauss_legendre_grid(bounds, nq[0])
+            quad_w = raw_w.ravel() * float(np.prod(0.5 * hi))
+        else:
+            nodes_1d = []
+            weights_1d = []
+            for p in range(d_dim):
+                xi, wi = np.polynomial.legendre.leggauss(nq[p])
+                # Map [-1, 1] -> [0, hi[p]]
+                nodes_1d.append(0.5 * hi[p] * (xi + 1.0))
+                weights_1d.append(0.5 * hi[p] * wi)
+
+            mesh_f = np.meshgrid(*nodes_1d, indexing="ij")
+            freqs = np.column_stack([g.ravel() for g in mesh_f])
+            mesh_w = np.meshgrid(*weights_1d, indexing="ij")
+            quad_w = np.ones(total_nodes, dtype=float)
+            for gw in mesh_w:
+                quad_w *= gw.ravel()
+
+        dens = np.asarray(spectral_density(freqs), dtype=float).ravel()
+        if dens.size != total_nodes:
+            raise ValueError(
+                f"spectral_density returned {dens.size} values for {total_nodes} quadrature nodes."
+            )
+        if not np.all(np.isfinite(dens)) or np.any(dens < 0.0):
+            raise ValueError(
+                "spectral_density must return finite, non-negative values."
+            )
+
+        weights = quad_w * dens
+        return cls(frequencies=freqs, weights=weights, theta=theta)
+
+    def __call__(self, d, grad_ind=None, hess_ind=None, derivative_params=None):
+        d = np.atleast_2d(np.asarray(d, dtype=float))
+        n_rows, d_dim = d.shape
+        if d_dim != self.n_dims:
+            raise ValueError(
+                f"BochnerKernel was configured for n_dims={self.n_dims}, "
+                f"but received lag array with {d_dim} columns."
+            )
+        theta = np.asarray(self.theta, dtype=float).ravel()
+        if theta.size != d_dim:
+            raise ValueError(
+                f"BochnerKernel theta length ({theta.size}) must equal n_dims ({d_dim})."
+            )
+        if grad_ind is not None and not (0 <= grad_ind < d_dim):
+            raise IndexError(
+                f"grad_ind={grad_ind} out of bounds for BochnerKernel with {d_dim} dimensions."
+            )
+        if hess_ind is not None and not (0 <= hess_ind < d_dim):
+            raise IndexError(
+                f"hess_ind={hess_ind} out of bounds for BochnerKernel with {d_dim} dimensions."
+            )
+
+        n_freq = self.frequencies.shape[0]
+        two_pi = 2.0 * np.pi
+        w_norm = self._w_norm
+        freq = self.frequencies
+        scaled_freq = freq * theta[None, :]  # (M, D)
+
+        # Keep temporary (chunk, M, D) arrays bounded in memory
+        nb_limit = max(1, min(int(1e4), int(1e6) // max(n_freq * d_dim, 1)))
+        out = np.empty((n_rows, 1), dtype=float)
+        dr = (
+            np.empty((n_rows, d_dim), dtype=float)
+            if (derivative_params is not None and grad_ind is None)
+            else None
+        )
+        dx = (
+            np.atleast_2d(np.asarray(derivative_params["dx"], dtype=float))
+            if dr is not None
+            else None
+        )
+
+        for start in range(0, n_rows, nb_limit):
+            end = min(start + nb_limit, n_rows)
+            d_blk = d[start:end]
+            arg = two_pi * d_blk[:, None, :] * scaled_freq[None, :, :]  # (B, M, D)
+            cos_f = np.cos(arg)
+
+            if grad_ind is not None:
+                if hess_ind is None:
+                    p_excl = SpectralMixture._prod_except(cos_f, {grad_ind})[..., 0]
+                    term = (
+                        -two_pi
+                        * d_blk[:, None, grad_ind]
+                        * freq[None, :, grad_ind]
+                        * np.sin(arg[:, :, grad_ind])
+                        * p_excl
+                    )
+                    out[start:end, 0] = term @ w_norm
+                elif grad_ind == hess_ind:
+                    c_mat = np.prod(cos_f, axis=2)  # (B, M)
+                    term = (
+                        -(two_pi**2)
+                        * (d_blk[:, None, grad_ind] ** 2)
+                        * (freq[None, :, grad_ind] ** 2)
+                        * c_mat
+                    )
+                    out[start:end, 0] = term @ w_norm
+                else:
+                    p_excl = SpectralMixture._prod_except(cos_f, {grad_ind, hess_ind})[
+                        ..., 0
+                    ]
+                    term = (
+                        (two_pi**2)
+                        * d_blk[:, None, grad_ind]
+                        * d_blk[:, None, hess_ind]
+                        * freq[None, :, grad_ind]
+                        * freq[None, :, hess_ind]
+                        * np.sin(arg[:, :, grad_ind])
+                        * np.sin(arg[:, :, hess_ind])
+                        * p_excl
+                    )
+                    out[start:end, 0] = term @ w_norm
+            else:
+                c_mat = np.prod(cos_f, axis=2)
+                out[start:end, 0] = c_mat @ w_norm
+                if dr is not None:
+                    dx_blk = dx[start:end]
+                    arg_x = two_pi * dx_blk[:, None, :] * scaled_freq[None, :, :]
+                    cos_x = np.cos(arg_x)
+                    dg_x = -two_pi * scaled_freq[None, :, :] * np.sin(arg_x)
+                    p_excl = SpectralMixture._all_prod_except(cos_x)
                     dr[start:end] = np.sum(
                         w_norm[None, :, None] * dg_x * p_excl, axis=1
                     )

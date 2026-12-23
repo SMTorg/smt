@@ -6,8 +6,21 @@ import unittest
 
 import numpy as np
 
-from smt.kernels import Matern32, RatQuad, SpectralMixture, SquarExp, SquarSinExp
+from smt.kernels import (
+    BochnerKernel,
+    Cosine,
+    Matern32,
+    RatQuad,
+    Sinc,
+    SpectralMixture,
+    SquarExp,
+    SquarSinExp,
+    WeightedSum,
+    Wendland,
+)
 from smt.surrogate_models import KRG
+from smt.surrogate_models.krg_based.krg_sampling import eig_grid, sample_eigen
+from smt.utils.quadrature import gauss_legendre_grid
 from smt.utils.sm_test_case import SMTestCase
 
 
@@ -443,6 +456,371 @@ class TestSpectralAndRatQuadKernels(SMTestCase):
             RatQuad([1.0, 2.0, 3.0])(self.D1)
         with self.assertRaises(ValueError):
             SquarExp([1.0, 2.0])(self.D1)
+
+    def test_wendland_compact_support_psd_and_derivatives(self):
+        rng = np.random.default_rng(17)
+        X4 = rng.uniform(0.0, 2.0, size=(12, 4))
+        D4 = np.abs(X4[:, None, :] - X4[None, :, :]).reshape(-1, 4)
+
+        # PSD & unit diagonal in 1D, 2D, and 4D for both C^2 and C^4
+        for smoothness in (2, 4):
+            self._assert_psd_and_unit_diag(
+                Wendland([0.4], smoothness=smoothness), self.D1, 12
+            )
+            self._assert_psd_and_unit_diag(
+                Wendland([0.3, 0.5], smoothness=smoothness), self.D2, 12
+            )
+            self._assert_psd_and_unit_diag(
+                Wendland([0.25, 0.35, 0.45, 0.2], smoothness=smoothness), D4, 12
+            )
+
+        # Verify exact textbook polynomial formulas across dimensions
+        d1 = np.array([[0.0], [0.5], [1.0], [1.5]])
+        u1 = np.sqrt(0.64) * d1[:, 0]  # theta=0.64 -> sqrt(theta)=0.8
+        om1 = np.maximum(1.0 - u1, 0.0)
+        np.testing.assert_allclose(
+            Wendland([0.64], smoothness=2)(d1).ravel(),
+            (om1**3) * (3.0 * u1 + 1.0),
+            atol=1e-14,
+        )
+        d2 = np.array([[0.0, 0.0], [0.3, 0.4], [0.6, 0.8], [1.2, 0.5]])
+        u2 = np.sqrt(d2[:, 0] ** 2 + d2[:, 1] ** 2)
+        om2 = np.maximum(1.0 - u2, 0.0)
+        np.testing.assert_allclose(
+            Wendland([1.0, 1.0], smoothness=2)(d2).ravel(),
+            (om2**4) * (4.0 * u2 + 1.0),
+            atol=1e-14,
+        )
+        np.testing.assert_allclose(
+            Wendland([1.0, 1.0], smoothness=4)(d2).ravel(),
+            (om2**6) * ((35.0 / 3.0) * u2**2 + 6.0 * u2 + 1.0),
+            atol=1e-14,
+        )
+        # 4D C^4: m = floor(4/2) + 5 = 7 -> (1 - u)_+^7 * (16 u^2 + 7 u + 1)
+        d4_pt = np.array([[0.2, 0.2, 0.2, 0.2], [1.0, 1.0, 0.0, 0.0]])
+        u4 = np.sqrt(np.sum(d4_pt**2, axis=1))
+        om4 = np.maximum(1.0 - u4, 0.0)
+        np.testing.assert_allclose(
+            Wendland([1.0, 1.0, 1.0, 1.0], smoothness=4)(d4_pt).ravel(),
+            (om4**7) * (16.0 * u4**2 + 7.0 * u4 + 1.0),
+            atol=1e-14,
+        )
+
+        # Exact compact support: value, grad, hess, and spatial derivs are identically 0 for u >= 1
+        d_out = np.array([[1.0, 0.0], [0.6, 0.8], [1.5, 2.0]])
+        for sm_ord in (2, 4):
+            wk = Wendland([1.0, 1.0], smoothness=sm_ord)
+            r_o, dr_o = wk(d_out, derivative_params={"dx": d_out})
+            np.testing.assert_array_equal(r_o, 0.0)
+            np.testing.assert_array_equal(dr_o, 0.0)
+            for i in range(2):
+                np.testing.assert_array_equal(wk(d_out, grad_ind=i), 0.0)
+                for j in range(2):
+                    np.testing.assert_array_equal(
+                        wk(d_out, grad_ind=i, hess_ind=j), 0.0
+                    )
+
+        # Analytic grad, Hessian, and spatial derivatives including d=0, partial zeros, interior, exterior
+        d1_mix = np.array([[0.0], [0.2], [0.7], [1.5]])
+        d2_mix = np.array([[0.0, 0.0], [0.0, 0.6], [0.5, 0.0], [0.3, 0.4], [1.3, 0.9]])
+        dx1 = np.array([[0.0], [0.3], [-0.6], [1.8], [-2.1]])
+        dx2 = np.array([[0.0, 0.0], [0.3, -0.4], [-0.5, 0.0], [0.0, 0.6], [-1.2, 1.1]])
+        for sm_ord in (2, 4):
+            self._assert_grad_and_hess(Wendland([0.45], smoothness=sm_ord), d1_mix)
+            self._assert_grad_and_hess(Wendland([0.4, 0.6], smoothness=sm_ord), d2_mix)
+            self._assert_spatial_derivatives(Wendland([0.45], smoothness=sm_ord), dx1)
+            self._assert_spatial_derivatives(
+                Wendland([0.4, 0.6], smoothness=sm_ord), dx2
+            )
+
+        # Structural equality & validation
+        self.assertEqual(Wendland([0.5], smoothness=2), Wendland([0.5], smoothness=2))
+        self.assertNotEqual(
+            Wendland([0.5], smoothness=2), Wendland([0.5], smoothness=4)
+        )
+        for bad_sm in (0, 1, 3, 6, True):
+            with self.assertRaises(ValueError):
+                Wendland([0.5], smoothness=bad_sm)
+        with self.assertRaises(ValueError):
+            Wendland([0.5, 0.6])(self.D1)
+        with self.assertRaises(IndexError):
+            Wendland([0.5])(self.D1, grad_ind=1)
+        with self.assertRaises(IndexError):
+            Wendland([0.5])(self.D1, grad_ind=0, hess_ind=1)
+
+    def test_cosine_and_sinc_psd_zeros_and_derivatives(self):
+        # PSD, unit diagonal, and negative correlations
+        for kern in (Cosine([0.7]), Sinc([0.9])):
+            R = self._assert_psd_and_unit_diag(kern, self.D1, 12)
+            self.assertLess(float(R.min()), 0.0)
+        for kern in (Cosine([0.6, 1.1]), Sinc([0.8, 1.2])):
+            R = self._assert_psd_and_unit_diag(kern, self.D2, 12)
+            self.assertLess(float(R.min()), 0.0)
+
+        # Include exact zero lags, tiny lags (Sinc Taylor branch |t| <= 1e-4), and exact zeros of cos/sinc
+        d1_special = np.array([[0.0], [1e-6], [0.25], [0.5], [1.0], [1.7]])
+        d2_special = np.array(
+            [
+                [0.0, 0.0],
+                [1e-6, 0.0],
+                [0.0, 1e-6],
+                [0.25, 0.7],  # cos(2*pi*1*0.25) = 0
+                [1.0, 0.6],  # sinc(1*1.0) = 0
+                [0.4, 1.0],  # sinc(1*1.0) = 0 in dim 1
+                [0.8, 1.3],
+            ]
+        )
+        dx1 = np.array([[0.0], [1e-6], [-0.25], [0.5], [-1.0], [1.7]])
+        dx2 = np.array(
+            [[0.0, 0.0], [1e-6, -0.5], [-0.25, 0.7], [1.0, -0.6], [-0.4, 1.0]]
+        )
+        for k1, k2 in (
+            (Cosine([1.0]), Cosine([1.0, 0.8])),
+            (Sinc([1.0]), Sinc([1.0, 1.0])),
+        ):
+            self._assert_grad_and_hess(k1, d1_special)
+            self._assert_grad_and_hess(k2, d2_special)
+            self._assert_spatial_derivatives(k1, dx1)
+            self._assert_spatial_derivatives(k2, dx2)
+
+        # Validation
+        for cls in (Cosine, Sinc):
+            with self.assertRaises(ValueError):
+                cls([0.5, 0.6])(self.D1)
+            with self.assertRaises(IndexError):
+                cls([0.5])(self.D1, grad_ind=1)
+            with self.assertRaises(IndexError):
+                cls([0.5])(self.D1, grad_ind=0, hess_ind=1)
+
+    def test_bochner_kernel_spectral_integrals_and_derivatives(self):
+        # 1. Bochner integral of Gaussian spectral density matches SquarExp to machine precision
+        ell = 0.7
+        k_gauss_boch = BochnerKernel.from_spectral_density(
+            lambda w: np.exp(-2.0 * (np.pi**2) * (ell**2) * (w[:, 0] ** 2)),
+            omega_max=3.5,
+            n_quad=48,
+            n_dims=1,
+        )
+        k_se_ref = SquarExp([1.0 / (2.0 * ell**2)])
+        np.testing.assert_allclose(k_gauss_boch(self.D1), k_se_ref(self.D1), atol=1e-12)
+
+        # 2. Bochner integral of boxcar spectral density on [0, 0.5] matches Sinc([1.0]) to machine precision
+        k_box_boch = BochnerKernel.from_spectral_density(
+            lambda w: np.ones(w.shape[0]),
+            omega_max=0.5,
+            n_quad=32,
+            n_dims=1,
+        )
+        np.testing.assert_allclose(
+            k_box_boch(self.D1), Sinc([1.0])(self.D1), atol=1e-12
+        )
+
+        # 3. Bochner integral of 1D Student-t spectral density (nu=3/2) approximates Matern32([1.0])
+        k_m32_boch = BochnerKernel.from_spectral_density(
+            lambda w: (1.0 + ((2.0 * np.pi * w[:, 0]) ** 2) / 3.0) ** (-2.0),
+            omega_max=25.0,
+            n_quad=128,
+            n_dims=1,
+        )
+        np.testing.assert_allclose(
+            k_m32_boch(self.D1), Matern32([1.0])(self.D1), atol=1e-3
+        )
+
+        # 4. 2D separable Gaussian spectral density matches 2D SquarExp (uniform & heterogeneous n_quad)
+        ell1, ell2 = 0.8, 0.5
+        k_se2_ref = SquarExp([1.0 / (2.0 * ell1**2), 1.0 / (2.0 * ell2**2)])
+        for nq_2d in (36, [30, 38]):
+            k_2d_boch = BochnerKernel.from_spectral_density(
+                lambda w: np.exp(
+                    -2.0 * (np.pi**2) * ((ell1 * w[:, 0]) ** 2 + (ell2 * w[:, 1]) ** 2)
+                ),
+                omega_max=[1.9, 3.0],
+                n_quad=nq_2d,
+                n_dims=2,
+            )
+            np.testing.assert_allclose(
+                k_2d_boch(self.D2), k_se2_ref(self.D2), atol=1e-10
+            )
+
+        # 5. PSD, unit diagonal, negative correlations, analytic grad/Hessian/spatial derivs
+        k_disc_1d = BochnerKernel([0.4, 1.2, 2.1], [0.5, 0.3, 0.2], theta=[0.9])
+        R1 = self._assert_psd_and_unit_diag(k_disc_1d, self.D1, 12)
+        self.assertLess(float(R1.min()), 0.0)
+        np.testing.assert_allclose(k_disc_1d.normalized_weights, [0.5, 0.3, 0.2])
+
+        k_disc_2d = BochnerKernel(
+            [[0.3, 0.8], [1.1, 0.4], [0.6, 1.4]],
+            [0.4, 0.35, 0.25],
+            theta=[0.8, 1.2],
+        )
+        R2 = self._assert_psd_and_unit_diag(k_disc_2d, self.D2, 12)
+        self.assertLess(float(R2.min()), 0.0)
+
+        self._assert_grad_and_hess(k_disc_1d, self.D1_with_zero)
+        self._assert_grad_and_hess(k_disc_2d, self.D2_with_zero)
+        dx1 = np.array([[0.0], [0.4], [-0.9], [1.6]])
+        dx2 = np.array([[0.0, 0.0], [0.5, -0.7], [-1.1, 0.0], [0.0, 0.8]])
+        self._assert_spatial_derivatives(k_disc_1d, dx1)
+        self._assert_spatial_derivatives(k_disc_2d, dx2)
+
+        # Equality & validation
+        self.assertEqual(
+            k_disc_1d, BochnerKernel([0.4, 1.2, 2.1], [0.5, 0.3, 0.2], theta=[0.9])
+        )
+        self.assertNotEqual(
+            k_disc_1d, BochnerKernel([0.4, 1.2, 2.2], [0.5, 0.3, 0.2], theta=[0.9])
+        )
+        with self.assertRaises(ValueError):
+            BochnerKernel([0.5, 1.0], [-0.1, 1.0])
+        with self.assertRaises(ValueError):
+            BochnerKernel([0.5, 1.0], [0.0, 0.0])
+        with self.assertRaises(ValueError):
+            BochnerKernel([0.5, 1.0], [1.0])
+        with self.assertRaises(ValueError):
+            BochnerKernel([0.5, 1.0], [0.5, 0.5], theta=[1.0, 2.0])
+        with self.assertRaises(ValueError):
+            k_disc_1d(self.D2)
+        with self.assertRaises(ValueError):
+            BochnerKernel.from_spectral_density(lambda w: -np.ones(w.shape[0]), 1.0)
+        with self.assertRaises(ValueError):
+            BochnerKernel.from_spectral_density(
+                lambda w: np.ones(w.shape[0]), 1.0, n_quad=100, n_dims=3
+            )
+
+    def test_wendland_cosine_sinc_bochner_krg_chunking_composition_and_pickle(self):
+        rng = np.random.default_rng(23)
+        # 1. Chunking consistency across N = 10_050 rows
+        dx = rng.uniform(-2.0, 2.0, size=(10050, 2))
+        d = np.abs(dx)
+        sl = slice(9995, 10010)
+        for kern in (
+            Wendland([0.4, 0.5], smoothness=2),
+            Wendland([0.4, 0.5], smoothness=4),
+            Cosine([0.6, 0.9]),
+            Sinc([0.7, 1.1]),
+            BochnerKernel(
+                [[0.3, 0.7], [0.9, 0.4], [0.5, 1.2]], [0.5, 0.3, 0.2], [0.8, 1.1]
+            ),
+        ):
+            r_all, dr_all = kern(d, derivative_params={"dx": dx})
+            r_ref, dr_ref = kern(d[sl], derivative_params={"dx": dx[sl]})
+            np.testing.assert_allclose(r_all[sl], r_ref, atol=1e-12)
+            np.testing.assert_allclose(dr_all[sl], dr_ref, atol=1e-12)
+            np.testing.assert_allclose(
+                kern(d, grad_ind=0)[sl], kern(d[sl], grad_ind=0), atol=1e-12
+            )
+            np.testing.assert_allclose(
+                kern(d, grad_ind=0, hess_ind=1)[sl],
+                kern(d[sl], grad_ind=0, hess_ind=1),
+                atol=1e-12,
+            )
+
+        # 2. End-to-end 1D KRG training, derivatives, composition, and pickle round-trip
+        xt = np.linspace(-2.5, 2.5, 16).reshape(-1, 1)
+        yt = np.sinc(xt).ravel()
+        xq = np.array([[-1.3], [0.25], [1.6]])
+
+        k_boch = BochnerKernel.from_spectral_density(
+            lambda w: np.exp(-2.0 * (np.pi**2) * (w[:, 0] ** 2)),
+            omega_max=2.5,
+            n_quad=24,
+            n_dims=1,
+        )
+        factories = [
+            lambda: Wendland([0.4], smoothness=2),
+            lambda: Wendland([0.4], smoothness=4),
+            lambda: Cosine([0.6]),
+            lambda: Sinc([0.8]),
+            lambda: copy.deepcopy(k_boch),
+            lambda: WeightedSum(
+                [Wendland([0.4], smoothness=4) * Cosine([0.6]), Sinc([0.8])]
+            ),
+        ]
+        for make_kern in factories:
+            sm = KRG(
+                corr=make_kern(),
+                poly="constant",
+                hyper_opt="Cobyla",
+                n_start=2,
+                nugget=1e-5,
+                seed=42,
+                print_global=False,
+            )
+            sm.set_training_values(xt, yt)
+            sm.train()
+            yp = sm.predict_values(xq)
+            self.assertEqual(yp.shape, (3, 1))
+            self.assertTrue(np.all(np.isfinite(yp)))
+
+            eps = 1e-5
+            dy_ana = sm.predict_derivatives(xq, 0)
+            dy_fd = (sm.predict_values(xq + eps) - sm.predict_values(xq - eps)) / (
+                2.0 * eps
+            )
+            np.testing.assert_allclose(dy_ana, dy_fd, rtol=1e-4, atol=1e-4)
+
+            sm_pkl = pickle.loads(pickle.dumps(sm))
+            np.testing.assert_allclose(sm_pkl.predict_values(xq), yp, atol=1e-12)
+            np.testing.assert_allclose(
+                sm_pkl.predict_variances(xq), sm.predict_variances(xq), atol=1e-12
+            )
+
+        # 3. 2D KRG predict_derivatives verification
+        X2 = rng.uniform(0.0, 2.0, size=(20, 2))
+        y2 = np.sin(2.0 * X2[:, 0]) * np.cos(1.5 * X2[:, 1])
+        xq2 = np.array([[0.5, 1.1], [1.4, 0.6]])
+        for make_kern in (
+            lambda: Wendland([0.4, 0.4], smoothness=4),
+            lambda: Sinc([0.7, 0.7]),
+            lambda: BochnerKernel([[0.3, 0.6], [0.8, 0.4]], [0.6, 0.4], [0.7, 0.7]),
+        ):
+            sm2 = KRG(
+                corr=make_kern(),
+                poly="constant",
+                hyper_opt="Cobyla",
+                n_start=1,
+                nugget=1e-5,
+                seed=42,
+                print_global=False,
+            )
+            sm2.set_training_values(X2, y2)
+            sm2.train()
+            eps = 1e-5
+            for kx in range(2):
+                step = np.zeros_like(xq2)
+                step[:, kx] = eps
+                dy_ana = sm2.predict_derivatives(xq2, kx)
+                dy_fd = (
+                    sm2.predict_values(xq2 + step) - sm2.predict_values(xq2 - step)
+                ) / (2.0 * eps)
+                np.testing.assert_allclose(dy_ana, dy_fd, rtol=1e-4, atol=1e-4)
+
+        # 4. Mercer / Karhunen-Loeve Nystrom sampling works with Wendland and BochnerKernel
+        x_grid, w_grid = gauss_legendre_grid(np.array([[-2.5], [2.5]]), 20)
+        for make_kern in (
+            lambda: Wendland([0.4], smoothness=4),
+            lambda: copy.deepcopy(k_boch),
+        ):
+            sm_kl = KRG(
+                corr=make_kern(),
+                poly="constant",
+                hyper_opt="Cobyla",
+                n_start=1,
+                nugget=1e-5,
+                seed=42,
+                print_global=False,
+            )
+            sm_kl.set_training_values(xt, yt)
+            sm_kl.train()
+            eigvals, eigvecs, M = eig_grid(sm_kl, x_grid, w_grid)
+            self.assertEqual(eigvals.shape[0], 20)
+            self.assertGreaterEqual(M, 1)
+            self.assertTrue(np.all(np.isfinite(eigvals)))
+            traj = sample_eigen(
+                sm_kl, xq, eigvals, eigvecs, x_grid, w_grid, M, n_traj=3
+            )
+            self.assertEqual(traj.shape, (3, 3))
+            self.assertTrue(np.all(np.isfinite(traj)))
 
 
 if __name__ == "__main__":
