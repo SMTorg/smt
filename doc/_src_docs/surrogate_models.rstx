@@ -16,6 +16,7 @@ SMT contains the surrogate modeling methods listed below.
    surrogate_models/genn
    surrogate_models/rbfgen
    surrogate_models/pce
+   surrogate_models/pfn
 
 
 Usage

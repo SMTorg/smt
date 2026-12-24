@@ -13,4 +13,6 @@ setuptools-scm  # version from git tags
 jenn >= 2.0
 egobox >= 1.0
 torch >= 2.4.1
+tabicl >= 2.2.1 # used by PFN
+pandas          # used by PFN for categorical variables
 jax >= 0.4.30   # automatic differentiation / XLA backend

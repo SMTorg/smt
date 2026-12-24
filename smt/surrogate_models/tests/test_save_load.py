@@ -2,6 +2,7 @@ import os
 import unittest
 
 import numpy as np
+from sklearn.gaussian_process import GaussianProcessRegressor
 
 from smt.problems import Sphere
 from smt.sampling_methods import LHS
@@ -15,6 +16,7 @@ from smt.surrogate_models import (
     LS,
     MGP,
     PCE,
+    PFN,
     QP,
     RBF,
     RMTB,
@@ -85,6 +87,7 @@ class TestSaveLoad(unittest.TestCase):
             RMTS,
             RMTB,
             RMTC,
+            PFN,
         ]
         rng = np.random.default_rng(42)
         N_inducing = 30
@@ -124,6 +127,8 @@ class TestSaveLoad(unittest.TestCase):
                     regularization_weight=0.0,
                     print_global=False,
                 )
+            elif surrogate == PFN:
+                sm = PFN(estimator=GaussianProcessRegressor(), print_global=False)
             else:
                 sm = surrogate(print_global=False)
             sm.set_training_values(xt, yt)

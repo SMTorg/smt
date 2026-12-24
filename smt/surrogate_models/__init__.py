@@ -50,6 +50,7 @@ __all__ = [
 
 from .idw import IDW
 from .pce import PCE, SparsePCE
+from .pfn import PFN
 from .rbf import RBF
 
-__all__ = __all__ + ["IDW", "RBF", "PCE", "SparsePCE"]
+__all__ = __all__ + ["IDW", "RBF", "PCE", "SparsePCE", "PFN"]
