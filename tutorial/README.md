@@ -110,6 +110,10 @@ More advanced notebooks or script could be find here: https://github.com/SMTorg/
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SMTorg/smt/blob/master/tutorial/Misc/SMT_CoopCompKRG.ipynb)
 
+* ### Prior-Data Fitted Networks (PFN) for Mixed-Variable Surrogate Modeling and BO
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SMTorg/smt/blob/master/tutorial/Misc/SMT_PFN_tutorial.ipynb)
+
 
 ## Mixed-integer and mixed-hierarchical surrogate models
 

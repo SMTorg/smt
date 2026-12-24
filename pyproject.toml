@@ -36,6 +36,10 @@ numba = ["numba>=0.64"]
 gpx = ["egobox>=1"]
 rbfgen = ["torch>=2.4.1"]
 jax = ["jax>=0.4.30"]
+pfn = ["tabicl>=2.0"]
+pfn-tabdpt = ["tabdpt>=1.3"]
+pfn-mitra = ["mitra-finetune>=0.3"]
+pfn-tabpfn = ["tabpfn>=2.0"]
 
 [project.urls]
 Homepage = "https://github.com/SMTorg/smt"

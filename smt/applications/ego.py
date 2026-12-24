@@ -20,7 +20,7 @@ from smt.applications.mixed_integer import (
 )
 from smt.design_space import BaseDesignSpace, DesignSpace
 from smt.sampling_methods import LHS
-from smt.surrogate_models import GEKPLS, GPX, KPLS, KPLSK, KRG, MGP, CoopCompKRG
+from smt.surrogate_models import GEKPLS, GPX, KPLS, KPLSK, KRG, MGP, PFN, CoopCompKRG
 
 
 class Evaluator(object):
@@ -119,8 +119,8 @@ class EGO(SurrogateBasedApplication):
         declare(
             "surrogate",
             KRG(print_global=False),
-            types=(KRG, KPLS, KPLSK, GEKPLS, MGP, GPX, CoopCompKRG),
-            desc="SMT kriging-based surrogate model used internaly",
+            types=(KRG, KPLS, KPLSK, GEKPLS, MGP, GPX, CoopCompKRG, PFN),
+            desc="SMT kriging-based or probabilistic surrogate model used internally",
         )
         self.options.declare(
             "seed",
@@ -202,33 +202,36 @@ class EGO(SurrogateBasedApplication):
         """Expected improvement"""
         y_data = np.atleast_2d(self.gpr.training_points[None][0][1])
         f_min = y_data[np.argmin(y_data[:, 0])]
-        pred = self.gpr.predict_values(points)
-        is_ri = self.options["is_ri"]
-
-        # Check to apply a reinterpolation only when it's possible
-        if isinstance(self.gpr, KRG) and is_ri:
-            sig = np.sqrt(self.gpr.predict_variances(points, is_ri=True))
+        if isinstance(self.gpr, PFN):
+            ei = self.gpr.predict_ei(points, f_min=float(f_min.ravel()[0]))
         else:
-            sig = np.sqrt(self.gpr.predict_variances(points))
+            pred = self.gpr.predict_values(points)
+            is_ri = self.options["is_ri"]
 
-        # initialization good format (array or scalar)
-        args0 = (f_min - pred) * 0.0
-        args1 = (f_min - pred) * 0.0
+            # Check to apply a reinterpolation only when it's possible
+            if isinstance(self.gpr, KRG) and is_ri:
+                sig = np.sqrt(self.gpr.predict_variances(points, is_ri=True))
+            else:
+                sig = np.sqrt(self.gpr.predict_variances(points))
 
-        if sig.size == 1 and np.abs(sig) > 1e-12:
-            args0 = (f_min - pred) / sig
-            args1 = (f_min - pred) * norm.cdf(args0)
-        elif sig.size > 1:
-            for i, sigma in enumerate(list(sig.T[0])):
-                if np.abs(sigma) > 1e-12:
-                    args0[i][0] = (f_min[0] - pred[i][0]) / sigma
-                    args1[i][0] = (f_min[0] - pred[i][0]) * norm.cdf(args0[i][0])
-        if (
-            sig.size == 1 and np.abs(sig) < 1e-12
-        ):  # can be use only if one point is computed
-            return 0.0
-        args2 = sig * norm.pdf(args0)
-        ei = args1 + args2
+            # initialization good format (array or scalar)
+            args0 = (f_min - pred) * 0.0
+            args1 = (f_min - pred) * 0.0
+
+            if sig.size == 1 and np.abs(sig) > 1e-12:
+                args0 = (f_min - pred) / sig
+                args1 = (f_min - pred) * norm.cdf(args0)
+            elif sig.size > 1:
+                for i, sigma in enumerate(list(sig.T[0])):
+                    if np.abs(sigma) > 1e-12:
+                        args0[i][0] = (f_min[0] - pred[i][0]) / sigma
+                        args1[i][0] = (f_min[0] - pred[i][0]) * norm.cdf(args0[i][0])
+            if (
+                sig.size == 1 and np.abs(sig) < 1e-12
+            ):  # can be use only if one point is computed
+                return 0.0
+            args2 = sig * norm.pdf(args0)
+            ei = args1 + args2
         # penalize the points already evaluated with tunneling
         if enable_tunneling:
             for i in range(len(points)):
@@ -286,20 +289,16 @@ class EGO(SurrogateBasedApplication):
         # Handle mixed integer optimization
         is_continuous = self.design_space.is_all_cont
         if not is_continuous:
-            self.categorical_kernel = self.gpr.options["categorical_kernel"]
             self.mixint = MixedIntegerContext(
                 self.design_space,
                 work_in_folded_space=True,
             )
+            if isinstance(self.gpr, PFN):
+                self.categorical_kernel = None
+            else:
+                self.categorical_kernel = self.gpr.options["categorical_kernel"]
+                self.gpr = self.mixint.build_kriging_model(self.gpr)
 
-            underlying_gpr = self.gpr
-            self.gpr = self.mixint.build_kriging_model(self.gpr)
-
-            self.categorical_kernel = underlying_gpr.options["categorical_kernel"]
-            self.mixint = MixedIntegerContext(
-                self.design_space,
-                work_in_folded_space=True,
-            )
             self._sampling = self.mixint.build_sampling_method(
                 seed=self.options["seed"],
             )
