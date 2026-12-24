@@ -6,6 +6,7 @@ This package is distributed under New BSD license.
 """
 
 import time
+import warnings
 from types import FunctionType
 from typing import Optional
 
@@ -18,7 +19,7 @@ from smt.applications.mixed_integer import (
     MixedIntegerContext,
     MixedIntegerSamplingMethod,
 )
-from smt.design_space import BaseDesignSpace, DesignSpace
+from smt.design_space import BaseDesignSpace, DesignSpace, FloatVariable
 from smt.sampling_methods import LHS
 from smt.surrogate_models import GEKPLS, GPX, KPLS, KPLSK, KRG, MGP, PFN, CoopCompKRG
 
@@ -203,35 +204,34 @@ class EGO(SurrogateBasedApplication):
         y_data = np.atleast_2d(self.gpr.training_points[None][0][1])
         f_min = y_data[np.argmin(y_data[:, 0])]
         if isinstance(self.gpr, PFN):
-            ei = self.gpr.predict_ei(points, f_min=float(f_min.ravel()[0]))
+            return self._pfn_ei(points, f_min[0], x_data if enable_tunneling else None)
+        pred = self.gpr.predict_values(points)
+        is_ri = self.options["is_ri"]
+
+        # Check to apply a reinterpolation only when it's possible
+        if isinstance(self.gpr, KRG) and is_ri:
+            sig = np.sqrt(self.gpr.predict_variances(points, is_ri=True))
         else:
-            pred = self.gpr.predict_values(points)
-            is_ri = self.options["is_ri"]
+            sig = np.sqrt(self.gpr.predict_variances(points))
 
-            # Check to apply a reinterpolation only when it's possible
-            if isinstance(self.gpr, KRG) and is_ri:
-                sig = np.sqrt(self.gpr.predict_variances(points, is_ri=True))
-            else:
-                sig = np.sqrt(self.gpr.predict_variances(points))
+        # initialization good format (array or scalar)
+        args0 = (f_min - pred) * 0.0
+        args1 = (f_min - pred) * 0.0
 
-            # initialization good format (array or scalar)
-            args0 = (f_min - pred) * 0.0
-            args1 = (f_min - pred) * 0.0
-
-            if sig.size == 1 and np.abs(sig) > 1e-12:
-                args0 = (f_min - pred) / sig
-                args1 = (f_min - pred) * norm.cdf(args0)
-            elif sig.size > 1:
-                for i, sigma in enumerate(list(sig.T[0])):
-                    if np.abs(sigma) > 1e-12:
-                        args0[i][0] = (f_min[0] - pred[i][0]) / sigma
-                        args1[i][0] = (f_min[0] - pred[i][0]) * norm.cdf(args0[i][0])
-            if (
-                sig.size == 1 and np.abs(sig) < 1e-12
-            ):  # can be use only if one point is computed
-                return 0.0
-            args2 = sig * norm.pdf(args0)
-            ei = args1 + args2
+        if sig.size == 1 and np.abs(sig) > 1e-12:
+            args0 = (f_min - pred) / sig
+            args1 = (f_min - pred) * norm.cdf(args0)
+        elif sig.size > 1:
+            for i, sigma in enumerate(list(sig.T[0])):
+                if np.abs(sigma) > 1e-12:
+                    args0[i][0] = (f_min[0] - pred[i][0]) / sigma
+                    args1[i][0] = (f_min[0] - pred[i][0]) * norm.cdf(args0[i][0])
+        if (
+            sig.size == 1 and np.abs(sig) < 1e-12
+        ):  # can be use only if one point is computed
+            return 0.0
+        args2 = sig * norm.pdf(args0)
+        ei = args1 + args2
         # penalize the points already evaluated with tunneling
         if enable_tunneling:
             for i in range(len(points)):
@@ -248,6 +248,19 @@ class EGO(SurrogateBasedApplication):
                         ei[i] = ei[i] - pena
                     ei[i] = max(ei[i], 0)
         return ei
+
+    def _pfn_ei(self, points, f_min, x_data=None):
+        """
+        Expected improvement of the first output with a PFN, penalized around x_data
+        if given (tunneling), in one batch as each prediction call is expensive
+        """
+        if x_data is None:
+            return self.gpr.predict_ei(points, f_min=f_min)[:, :1]
+        ei = self.gpr.predict_ei(np.vstack((points, x_data)), f_min=f_min)[:, :1]
+        ei, ei_data = ei[: len(points)], ei[len(points) :]
+        dist = np.linalg.norm(points[:, None] - x_data[None], axis=2)
+        pena = np.maximum(ei - ei_data.T, 0) / (1e-9 + dist**4)
+        return np.maximum(ei - np.sum(pena, axis=1, keepdims=True), 0)
 
     def SBO(self, point):
         """Surrogate based optimization: min the surrogate model by suing the mean mu"""
@@ -282,6 +295,9 @@ class EGO(SurrogateBasedApplication):
         self.gpr = self.options["surrogate"]
         if "is_ri" in self.gpr.options:
             self.gpr.options["is_ri"] = self.options["is_ri"]
+        elif self.options["is_ri"] and isinstance(self.gpr, PFN):
+            warnings.warn("is_ri has no effect with a PFN surrogate")
+        self._rng = np.random.default_rng(self.options["seed"])
         self.design_space: BaseDesignSpace = self.gpr.design_space
         if isinstance(self.design_space, DesignSpace):
             self.design_space.seed = self.options["seed"]
@@ -294,6 +310,7 @@ class EGO(SurrogateBasedApplication):
                 work_in_folded_space=True,
             )
             if isinstance(self.gpr, PFN):
+                # PFN handles the folded design space by itself
                 self.categorical_kernel = None
             else:
                 self.categorical_kernel = self.gpr.options["categorical_kernel"]
@@ -390,6 +407,9 @@ class EGO(SurrogateBasedApplication):
         elif criterion == "LCB":
             self.obj_k = lambda x: self.LCB(np.atleast_2d(x))
 
+        if not self.gpr.supports["variance_derivatives"]:
+            return self._find_best_candidate(x_data, y_data)
+
         success = False
         n_optim = 1  # in order to have some success optimizations with SLSQP
         while not success and n_optim <= n_max_optim:
@@ -435,6 +455,62 @@ class EGO(SurrogateBasedApplication):
         x_et_k = np.atleast_2d(opt["x"])
 
         return x_et_k, True
+
+    def _find_best_candidate(self, x_data, y_data):
+        """
+        Derivative-free counterpart of the multistart SLSQP of _find_best_point, for
+        surrogates that are not differentiable (finite differences are meaningless in
+        single precision) and much faster on a batch of points than point by point.
+
+        The criterion is computed on 10 * n_start random points, then on 3 batches of
+        5 * n_start points drawn closer and closer to the best ones. Points already
+        evaluated are never proposed again. New random points are drawn at most
+        n_max_optim times, until the criterion is finite for one of them.
+        """
+        n_start = self.options["n_start"]
+        space = self.design_space
+        lower, upper = space.get_num_bounds().astype(float).T
+        is_cat = space.is_cat_mask
+        is_discrete = [
+            not isinstance(dv, FloatVariable) for dv in space.design_variables
+        ]
+        x_known, _ = space.correct_get_acting(np.array(x_data, dtype=float))
+        x_best = x_known[[np.argmin(np.reshape(y_data, (len(x_known), -1))[:, 0])]]
+
+        def evaluate(x_new, x, obj):
+            """Add to x and obj the valid points of x_new that are not known yet"""
+            x_new, _ = space.correct_get_acting(x_new)
+            seen = np.vstack((x_known, x))
+            _, first = np.unique(np.vstack((seen, x_new)), axis=0, return_index=True)
+            x_new = x_new[np.sort(first[first >= len(seen)]) - len(seen)]
+            if len(x_new) == 0:
+                return x, obj
+            obj_new = np.reshape(self.obj_k(x_new), (len(x_new), -1))[:, 0]
+            finite = np.isfinite(obj_new)
+            return np.vstack((x, x_new[finite])), np.append(obj, obj_new[finite])
+
+        x, obj = np.empty((0, len(lower))), np.empty(0)
+        for _ in range(self.options["n_max_optim"]):
+            size = (10 * n_start, len(lower))
+            x, obj = evaluate(self._rng.uniform(lower, upper, size), x, obj)
+            if len(x) > 0:
+                break
+        else:
+            return np.atleast_2d(0), False
+
+        size = (5 * n_start, len(lower))
+        for radius in (0.1, 0.02, 0.004):
+            best = np.argsort(obj, kind="stable")[: max(1, n_start // 4)]
+            centers = np.vstack((x[best], x_best))
+            x_new = self._rng.choice(centers, size[0])
+            step = self._rng.normal(0, radius, size) * (upper - lower)
+            x_new = np.clip(np.where(is_cat, x_new, x_new + step), lower, upper)
+            # Small steps do not change discrete variables: redraw some of them
+            redraw = is_discrete & (self._rng.random(size) < 0.2)
+            x_new = np.where(redraw, self._rng.uniform(lower, upper, size), x_new)
+            x, obj = evaluate(x_new, x, obj)
+
+        return x[[np.argmin(obj)]], True
 
     def _get_virtual_point(self, x, y_data):
         """

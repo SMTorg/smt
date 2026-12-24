@@ -1,15 +1,20 @@
-"""Unit and integration tests for the PFN (Prior-Data Fitted Network) surrogate wrapper."""
+"""Tests of the PFN (pretrained tabular foundation model) surrogate wrapper."""
 
 import os
 import pickle
+import subprocess
+import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
 import numpy as np
 from scipy.stats import norm
 from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import RBF as SkRBF
+from sklearn.gaussian_process.kernels import RBF
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 from smt.applications import EGO
 from smt.design_space import (
@@ -23,547 +28,414 @@ from smt.surrogate_models import PFN
 from smt.surrogate_models.pfn import (
     PANDAS_AVAILABLE,
     TABICL_AVAILABLE,
-    _bar_distribution_ei,
-    _bar_distribution_moments,
-    _bar_distribution_quantiles,
-    _gaussian_ei,
     _quantiles_to_ei,
-    _quantiles_to_mean_variance,
+    _quantiles_to_variance,
 )
 from smt.utils.sm_test_case import SMTestCase
 
-
-def _encode_mock_X(X):
-    """Convert numeric array or mixed pandas DataFrame to float matrix for mocks."""
-    if hasattr(X, "dtypes"):
-        cols = []
-        for col in X.columns:
-            s = X[col]
-            if hasattr(s, "cat"):
-                cols.append(s.cat.codes.to_numpy(dtype=float))
-            else:
-                cols.append(s.to_numpy(dtype=float))
-        return np.column_stack(cols)
-    return np.atleast_2d(np.asarray(X, dtype=float))
+RUN_LIVE_TESTS = TABICL_AVAILABLE and os.environ.get("RUN_SLOW_TESTS") == "1"
 
 
-class _MockTabICLRegressor:
-    """Faithful mock of TabICLRegressor's fit/predict(output_type, alphas) API."""
+def gaussian_ei(mean, std, f_min):
+    z = (f_min - mean) / std
+    return (f_min - mean) * norm.cdf(z) + std * norm.pdf(z)
 
-    def __init__(self, n_estimators=8, random_state=None, device=None, model_path=None):
+
+class MockTabICLRegressor:
+    """Gaussian predictions through the interface of tabicl.TabICLRegressor."""
+
+    def __init__(
+        self,
+        n_estimators=8,
+        random_state=42,
+        device=None,
+        model_path=None,
+        kv_cache=False,
+    ):
         self.n_estimators = n_estimators
         self.random_state = random_state
         self.device = device
         self.model_path = model_path
-        self.seen_X_fit = None
-        self.seen_X_predict = None
 
     def fit(self, X, y):
-        self.seen_X_fit = X
-        self._X = _encode_mock_X(X)
-        self._y = np.asarray(y, dtype=float).ravel()
+        self.X_fit = X
+        self.x = np.asarray(X, dtype=float)
+        self.y = y
         return self
 
-    def _mean_std(self, X):
-        self.seen_X_predict = X
-        Xq = _encode_mock_X(X)
-        dists = np.linalg.norm(Xq[:, None, :] - self._X[None, :, :], axis=2)
-        w = np.exp(-0.5 * (dists**2)) + 1e-12
-        w /= np.sum(w, axis=1, keepdims=True)
-        mu = w @ self._y
-        min_d = np.min(dists, axis=1)
-        std = 0.05 + 0.4 * (1.0 - np.exp(-0.5 * min_d**2))
-        return mu, std
+    def mean_std(self, X):
+        dist = np.linalg.norm(np.asarray(X, dtype=float)[:, None] - self.x, axis=2)
+        w = np.exp(-0.5 * dist**2) + 1e-12
+        return w @ self.y / w.sum(axis=1), 0.05 + 0.2 * dist.min(axis=1)
 
     def predict(self, X, output_type="mean", alphas=None):
-        mu, std = self._mean_std(X)
+        self.X_predict = X
+        mean, std = self.mean_std(X)
+        results = {}
         if output_type == "mean":
-            return mu
-        if output_type == "variance":
-            return std**2
-        if output_type == "median":
-            return mu
+            results["mean"] = mean
         if output_type == "quantiles":
-            a = np.asarray(alphas, dtype=float)
-            return mu[:, None] + std[:, None] * norm.ppf(a)[None, :]
-        raise ValueError(f"Unsupported output_type={output_type!r}")
+            results["quantiles"] = mean[:, None] + np.outer(std, norm.ppf(alphas))
+        # tabicl raises KeyError for unknown types, such as "full"
+        return results[output_type]
 
 
-class _MockTabDPTRegressor:
-    """Faithful mock of TabDPT 1.3 Regressor returning FullPrediction(logits, borders)."""
-
-    def __init__(self, device=None, model_weight_path=None):
-        self.device = device
-        self.model_weight_path = model_weight_path
-        self._borders = np.linspace(-3.0, 5.0, 81)
-
+class PointRegressor:
     def fit(self, X, y):
-        self._X = _encode_mock_X(X)
-        self._y = np.asarray(y, dtype=float).ravel()
-        return self
-
-    def _logits(self, X):
-        Xq = _encode_mock_X(X)
-        dists = np.linalg.norm(Xq[:, None, :] - self._X[None, :, :], axis=2)
-        w = np.exp(-(dists**2)) + 1e-12
-        w /= np.sum(w, axis=1, keepdims=True)
-        mu = w @ self._y
-        std = 0.25 + 0.3 * np.min(dists, axis=1)
-        centers = 0.5 * (self._borders[:-1] + self._borders[1:])
-        return -0.5 * ((centers[None, :] - mu[:, None]) / std[:, None]) ** 2
-
-    def predict(self, X, output_type="mean"):
-        logits = self._logits(X)
-        if output_type == "full":
-            return {"logits": logits, "borders": self._borders}
-        if output_type == "mean":
-            mean, _ = _bar_distribution_moments(logits, self._borders)
-            return mean
-        raise ValueError(f"Unsupported output_type={output_type!r}")
-
-
-class _MockCriterion:
-    def __init__(self, borders):
-        self.borders = borders
-
-    def variance(self, logits):
-        _, var = _bar_distribution_moments(logits, self.borders)
-        return var
-
-
-class _MockTabPFNRegressor:
-    """Faithful mock of TabPFNRegressor (list[ndarray] quantiles & full criterion dict)."""
-
-    def __init__(
-        self,
-        categorical_features_indices=None,
-        device=None,
-        model_path=None,
-        random_state=None,
-    ):
-        self.categorical_features_indices = categorical_features_indices
-        self.device = device
-        self.model_path = model_path
-        self.random_state = random_state
-        self._borders = np.linspace(-4.0, 4.0, 65)
-
-    def fit(self, X, y):
-        self._X = _encode_mock_X(X)
-        self._y = np.asarray(y, dtype=float).ravel()
-        return self
-
-    def _logits(self, X):
-        Xq = _encode_mock_X(X)
-        mu = np.mean(self._y) + 0.2 * np.sum(Xq, axis=1)
-        centers = 0.5 * (self._borders[:-1] + self._borders[1:])
-        return -0.5 * ((centers[None, :] - mu[:, None]) / 0.5) ** 2
-
-    def predict(self, X, output_type="mean", quantiles=None):
-        logits = self._logits(X)
-        mean, _ = _bar_distribution_moments(logits, self._borders)
-        if output_type == "mean":
-            return mean
-        if output_type == "quantiles":
-            q_mat = _bar_distribution_quantiles(logits, self._borders, quantiles)
-            return [q_mat[:, k] for k in range(q_mat.shape[1])]
-        if output_type == "full":
-            return {
-                "mean": mean,
-                "logits": logits,
-                "criterion": _MockCriterion(self._borders),
-            }
-        raise ValueError(f"Unsupported output_type={output_type!r}")
-
-
-class _PointOnlyRegressor:
-    """Point-only estimator without variance/quantile support."""
-
-    def fit(self, X, y):
-        self._mean = float(np.mean(y))
         return self
 
     def predict(self, X):
-        return np.full(len(X), self._mean, dtype=float)
+        return np.zeros(len(X))
+
+
+def make_mock():
+    return MockTabICLRegressor()
+
+
+def trained(xt, yt, **options):
+    options.setdefault("estimator", MockTabICLRegressor())
+    sm = PFN(print_global=False, **options)
+    sm.set_training_values(xt, yt)
+    sm.train()
+    return sm
 
 
 class TestPFN(SMTestCase):
-    def test_bar_and_quantile_distribution_math_exactness(self):
-        # 1. Exact single uniform bin [2, 6]: mean=4, var=(4^2)/12, exact quantiles & EI
-        borders = np.array([2.0, 6.0])
-        logits = np.array([[0.0]])
-        mean, var = _bar_distribution_moments(logits, borders)
-        np.testing.assert_allclose(mean, [4.0], atol=1e-14)
-        np.testing.assert_allclose(var, [16.0 / 12.0], atol=1e-14)
+    def setUp(self):
+        self.xt = np.random.default_rng(0).uniform(0.0, 2.0, (15, 2))
+        self.yt = np.sin(self.xt[:, :1]) + 0.5 * self.xt[:, 1:]
+        self.xq = np.random.default_rng(1).uniform(0.0, 2.0, (6, 2))
 
-        q = _bar_distribution_quantiles(logits, borders, [0.25, 0.5, 0.75])
-        np.testing.assert_allclose(q, [[3.0, 4.0, 5.0]], atol=1e-14)
+    def test_gaussian_quantiles_give_exact_variance_and_ei(self):
+        mean, std = np.array([1.2, -3.0, 1e7]), np.array([0.6, 2.0, 0.5])
+        for z in (np.linspace(-4, 4, 99), np.array([-1.0, 0.3, 0.5])):
+            q = mean[:, None] + np.outer(std, z)
+            np.testing.assert_allclose(
+                _quantiles_to_variance(q, norm.cdf(z)), std**2, rtol=1e-6
+            )
+            # Including f_min far outside of the range of the quantiles
+            for n_std in (-7.0, -4.5, -1.0, 0.0, 2.0, 6.0):
+                for k in range(2):
+                    f_min = mean[k] + n_std * std[k]
+                    ei = _quantiles_to_ei(q[k : k + 1], norm.cdf(z), f_min)
+                    self.assertGreater(ei[0], 0.0)
+                    np.testing.assert_allclose(
+                        ei, gaussian_ei(mean[k], std[k], f_min), rtol=1e-6
+                    )
 
-        # EI for U(2, 6): below 2 -> 0; at 4 -> (4-2)^2 / (2*4) = 0.5; at 8 -> 8 - 4 = 4.0
-        np.testing.assert_allclose(
-            _bar_distribution_ei(logits, borders, 1.5), [0.0], atol=1e-14
-        )
-        np.testing.assert_allclose(
-            _bar_distribution_ei(logits, borders, 4.0), [0.5], atol=1e-14
-        )
-        np.testing.assert_allclose(
-            _bar_distribution_ei(logits, borders, 8.0), [4.0], atol=1e-14
-        )
+    def test_non_gaussian_and_degenerate_quantiles(self):
+        # Uniform distribution on [0, 1]
+        alphas = norm.cdf(np.linspace(-4, 4, 199))
+        q = alphas[None, :]
+        np.testing.assert_allclose(_quantiles_to_variance(q, alphas), 1 / 12, rtol=1e-3)
+        for f_min in (0.1, 0.5, 0.9):
+            np.testing.assert_allclose(
+                _quantiles_to_ei(q, alphas, f_min), f_min**2 / 2, rtol=2e-3
+            )
+        # All the mass on one value, below, at and above f_min
+        q = np.full((1, 199), 2.0)
+        np.testing.assert_allclose(_quantiles_to_variance(q, alphas), 0.0, atol=1e-12)
+        for f_min, ei in ((1.0, 0.0), (2.0, 0.0), (5.0, 3.0)):
+            np.testing.assert_allclose(
+                _quantiles_to_ei(q, alphas, f_min), ei, atol=1e-12
+            )
 
-        # 2. Dense Gaussian histogram matches closed-form Gaussian moments, quantiles & EI
-        mu_true, sig_true = 1.2, 0.6
-        edges = np.linspace(mu_true - 6 * sig_true, mu_true + 6 * sig_true, 401)
-        centers = 0.5 * (edges[:-1] + edges[1:])
-        g_logits = (-0.5 * ((centers - mu_true) / sig_true) ** 2)[None, :]
-        m_bar, v_bar = _bar_distribution_moments(g_logits, edges)
-        np.testing.assert_allclose(m_bar, [mu_true], atol=1e-5)
-        np.testing.assert_allclose(v_bar, [sig_true**2], atol=1e-4)
-
-        for f_min in (0.4, 1.2, 2.0):
-            ei_bar = _bar_distribution_ei(g_logits, edges, f_min)
-            ei_exact = _gaussian_ei(np.array([mu_true]), np.array([sig_true**2]), f_min)
-            np.testing.assert_allclose(ei_bar, ei_exact, rtol=1e-3, atol=1e-4)
-
-        # 3. Quantile grid moments and piecewise-linear EI match Gaussian truth
-        alphas = np.linspace(0.005, 0.995, 199)
-        q_gauss = (mu_true + sig_true * norm.ppf(alphas))[None, :]
-        m_q, v_q = _quantiles_to_mean_variance(q_gauss, alphas)
-        np.testing.assert_allclose(m_q, [mu_true], atol=1e-4)
-        np.testing.assert_allclose(v_q, [sig_true**2], rtol=2e-2)
-        for f_min in (0.4, 1.2, 2.0):
-            ei_q = _quantiles_to_ei(q_gauss, alphas, f_min)
-            ei_exact = _gaussian_ei(np.array([mu_true]), np.array([sig_true**2]), f_min)
-            np.testing.assert_allclose(ei_q, ei_exact, rtol=2e-2, atol=1e-3)
-
-        # 4. Bimodal / skewed non-Gaussian bar EI beats Gaussian EI check (exact vs Monte Carlo)
-        bi_edges = np.array([0.0, 1.0, 2.0, 9.0, 10.0])
-        bi_logits = np.log(
-            np.array([[0.5, 1e-12, 1e-12, 0.5]])
-        )  # 50% U(0,1), 50% U(9,10)
-        # For f_min = 1.0: exact EI = 0.5 * (1.0 - 0.5) + 0.5 * 0 = 0.25
-        np.testing.assert_allclose(
-            _bar_distribution_ei(bi_logits, bi_edges, 1.0), [0.25], atol=1e-10
-        )
-
-    def test_all_backend_protocols_and_multioutput(self):
-        rng = np.random.default_rng(0)
-        xt = rng.uniform(0.0, 2.0, size=(15, 2))
-        yt_1 = (np.sin(xt[:, 0]) + 0.5 * xt[:, 1]).reshape(-1, 1)
-        yt_2 = np.column_stack([yt_1[:, 0], np.cos(xt[:, 0]) - xt[:, 1]])
-        xq = rng.uniform(0.0, 2.0, size=(6, 2))
-
-        estimators = [
-            ("tabicl-mock", _MockTabICLRegressor()),
-            ("tabdpt-mock", _MockTabDPTRegressor()),
-            ("tabpfn-mock", _MockTabPFNRegressor()),
-            (
-                "sklearn-gp",
-                GaussianProcessRegressor(kernel=SkRBF(), alpha=1e-3, random_state=0),
-            ),
-            ("factory", lambda: _MockTabICLRegressor(n_estimators=4)),
-        ]
-        for label, est in estimators:
-            with self.subTest(estimator=label):
-                # Single-output
-                sm = PFN(estimator=est, print_global=False)
-                sm.set_training_values(xt, yt_1)
-                sm.train()
-                y_val = sm.predict_values(xq)
-                y_var = sm.predict_variances(xq)
-                y_q = sm.predict_quantiles(xq, alphas=[0.1, 0.5, 0.9])
-                y_ei = sm.predict_ei(xq)
-
-                self.assertEqual(y_val.shape, (6, 1))
-                self.assertEqual(y_var.shape, (6, 1))
-                self.assertEqual(y_q.shape, (6, 3))
-                self.assertEqual(y_ei.shape, (6, 1))
-                self.assertTrue(np.all(y_var >= 0.0))
-                self.assertTrue(np.all(y_ei >= 0.0))
-                self.assertTrue(np.all(y_q[:, 0] <= y_q[:, 1] + 1e-10))
-                self.assertTrue(np.all(y_q[:, 1] <= y_q[:, 2] + 1e-10))
-
-                # Multi-output
-                sm2 = PFN(estimator=est, print_global=False)
-                sm2.set_training_values(xt, yt_2)
-                sm2.train()
-                self.assertEqual(sm2.predict_values(xq).shape, (6, 2))
-                self.assertEqual(sm2.predict_variances(xq).shape, (6, 2))
-                self.assertEqual(
-                    sm2.predict_quantiles(xq, alphas=[0.2, 0.8]).shape, (6, 2, 2)
+    def test_estimator_interfaces(self):
+        gp = GaussianProcessRegressor(RBF(), alpha=1e-3, optimizer=None)
+        yt2 = np.hstack([self.yt, -2 * self.yt])
+        for estimator in (
+            MockTabICLRegressor(),
+            gp,
+            make_pipeline(StandardScaler(), gp),
+            MockTabICLRegressor,
+            make_mock,
+        ):
+            with self.subTest(estimator=estimator):
+                sm = trained(self.xt, self.yt, estimator=estimator)
+                mean = sm.predict_values(self.xq)
+                var = sm.predict_variances(self.xq)
+                q = sm.predict_quantiles(self.xq)
+                self.assertEqual(mean.shape, (6, 1))
+                self.assertEqual(q.shape, (6, 3))
+                np.testing.assert_allclose(q[:, 1:2], mean, atol=1e-8)
+                np.testing.assert_allclose(
+                    q[:, 2:], mean + np.sqrt(var) * norm.ppf(0.9), atol=1e-8
                 )
-                self.assertEqual(sm2.predict_ei(xq, f_min=[0.0, -0.5]).shape, (6, 2))
+                np.testing.assert_allclose(
+                    sm.predict_ei(self.xq),
+                    gaussian_ei(mean, np.sqrt(var), self.yt.min()),
+                    atol=1e-8,
+                )
 
-    def test_mixed_design_space_ordinal_and_categorical_routing(self):
+                sm = trained(self.xt, yt2, estimator=estimator)
+                mean = sm.predict_values(self.xq)
+                std = np.sqrt(sm.predict_variances(self.xq))
+                self.assertEqual(mean.shape, (6, 2))
+                self.assertEqual(std.shape, (6, 2))
+                np.testing.assert_array_equal(sm.predict_quantiles(self.xq)[:, :, 0], q)
+                ei = sm.predict_ei(self.xq, f_min=[0.1, -0.5])
+                for j, f_min in enumerate([0.1, -0.5]):
+                    np.testing.assert_allclose(
+                        ei[:, j], gaussian_ei(mean[:, j], std[:, j], f_min), atol=1e-8
+                    )
+
+    def test_quantiles_order_and_crossing(self):
+        class Crossing(MockTabICLRegressor):
+            def predict(self, X, output_type="mean", alphas=None):
+                return super().predict(X, output_type, alphas)[:, ::-1]
+
+        sm = trained(self.xt, self.yt)
+        expected = sm.predict_quantiles(self.xq, [0.1, 0.5, 0.9])
+        np.testing.assert_array_equal(
+            sm.predict_quantiles(self.xq, [0.9, 0.1, 0.5, 0.9]),
+            expected[:, [2, 0, 1, 2]],
+        )
+        sm = trained(self.xt, self.yt, estimator=Crossing())
+        np.testing.assert_array_equal(
+            sm.predict_quantiles(self.xq, [0.1, 0.5, 0.9]), expected
+        )
+
+    def test_mixed_design_space(self):
         ds = DesignSpace(
             [
                 FloatVariable(0.0, 10.0),
                 IntegerVariable(1, 5),
                 OrdinalVariable([0.0625, 0.125, 0.25, 0.5]),
-                CategoricalVariable(["steel", "aluminum", "titanium"]),
+                OrdinalVariable(["low", "medium", "high"]),
+                # Labels which are the same as strings
+                CategoricalVariable(["1", 1, "steel"]),
             ]
         )
-        # Encoded SMT folded space: col2 in {0..3}, col3 in {0..2}
+        # The last categorical level is missing
         xt = np.array(
+            [[1.0, 2, 0, 0, 0], [3.5, 4, 1, 1, 1], [6.0, 1, 2, 2, 0], [8.5, 5, 3, 0, 1]]
+        )
+        # Relaxed values, as given by a continuous optimizer
+        xq = np.array([[4.0, 2.9, 2.1, 1.9, 1.9], [12.0, 1.1, 0.2, 0.1, 0.1]])
+        expected = [[4.0, 3, 0.25, 2, 2], [12.0, 1, 0.0625, 0, 0]]
+        for pandas_available in {PANDAS_AVAILABLE, False}:
+            with mock.patch(
+                "smt.surrogate_models.pfn.PANDAS_AVAILABLE", pandas_available
+            ):
+                sm = trained(xt, xt[:, 0], design_space=ds)
+                xq_before = xq.copy()
+                sm.predict_values(xq)
+            np.testing.assert_array_equal(xq, xq_before)
+            model = sm._models[0]
+            np.testing.assert_array_equal(np.asarray(model.X_predict), expected)
+            np.testing.assert_array_equal(
+                np.asarray(model.X_fit)[:, 2], [0.0625, 0.125, 0.25, 0.5]
+            )
+            if pandas_available:
+                dtypes = [str(t) for t in model.X_predict.dtypes]
+                self.assertEqual(dtypes, ["float64"] * 4 + ["category"])
+                self.assertEqual(list(model.X_predict["x4"].cat.categories), [0, 1, 2])
+            else:
+                self.assertIsInstance(model.X_predict, np.ndarray)
+
+        with self.assertRaises(ValueError):
+            trained(self.xt, self.yt, design_space=ds)
+
+    def test_hierarchical_design_space(self):
+        ds = DesignSpace(
             [
-                [1.0, 2.0, 0.0, 0.0],
-                [3.5, 4.0, 1.0, 1.0],
-                [6.0, 1.0, 2.0, 2.0],
-                [8.5, 5.0, 3.0, 0.0],
-                [2.2, 3.0, 1.0, 2.0],
-                [7.1, 2.0, 3.0, 1.0],
+                CategoricalVariable(["A", "B"]),
+                FloatVariable(0.0, 1.0),
             ]
         )
-        yt = (xt[:, 0] * 0.1 + xt[:, 2] - 0.5 * xt[:, 3]).reshape(-1, 1)
-        xq = np.array([[4.0, 3.0, 2.1, 1.9], [9.0, 1.0, 0.2, 0.1]])
-
-        mock_icl = _MockTabICLRegressor()
-        sm = PFN(design_space=ds, estimator=mock_icl, print_global=False)
-        sm.set_training_values(xt, yt)
-        sm.train()
-        _ = sm.predict_values(xq)
-
-        fitted_est = sm._models[0]
-        if PANDAS_AVAILABLE:
-            df_fit = fitted_est.seen_X_fit
-            self.assertTrue(hasattr(df_fit, "dtypes"))
-            # Categorical column (col 3) is unordered pandas Categorical with string labels
-            self.assertTrue(hasattr(df_fit["x3"], "cat"))
-            self.assertFalse(df_fit["x3"].cat.ordered)
-            self.assertEqual(
-                list(df_fit["x3"].cat.categories), ["steel", "aluminum", "titanium"]
-            )
-            self.assertEqual(
-                list(df_fit["x3"]),
-                ["steel", "aluminum", "titanium", "steel", "titanium", "aluminum"],
-            )
-            # Ordinal column (col 2) mapped to exact physical numeric gauge values
-            np.testing.assert_allclose(
-                df_fit["x2"].to_numpy(), [0.0625, 0.125, 0.25, 0.5, 0.125, 0.5]
-            )
-            # Query projection rounds 2.1 -> idx 2 (0.25) and 1.9 -> idx 2 ("titanium")
-            df_q = fitted_est.seen_X_predict
-            np.testing.assert_allclose(df_q["x2"].to_numpy(), [0.25, 0.0625])
-            self.assertEqual(list(df_q["x3"]), ["titanium", "steel"])
-
-        # Numeric encoding mode keeps float64 ndarray and projects categorical/ordinal levels
-        sm_num = PFN(
+        ds.declare_decreed_var(decreed_var=1, meta_var=0, meta_value="A")
+        sm = trained(
+            np.array([[0, 0.1], [0, 0.9], [1, 0.3], [1, 0.8]]),
+            np.arange(4.0),
             design_space=ds,
-            estimator=_MockTabICLRegressor(),
-            categorical_encoding="numeric",
-            print_global=False,
         )
-        sm_num.set_training_values(xt, yt)
-        sm_num.train()
-        _ = sm_num.predict_values(xq)
-        arr_q = sm_num._models[0].seen_X_predict
-        self.assertIsInstance(arr_q, np.ndarray)
-        np.testing.assert_allclose(arr_q[:, 2], [0.25, 0.0625])
-        np.testing.assert_allclose(arr_q[:, 3], [2.0, 0.0])
+        # The second variable has no effect when it is not acting
+        y = sm.predict_values(np.array([[1, 0.0], [1, 1.0], [0, 0.0], [0, 1.0]]))
+        self.assertEqual(y[0], y[1])
+        self.assertNotEqual(y[2], y[3])
 
-        # Explicit categorical_features without DesignSpace
-        sm_cf = PFN(
-            categorical_features=[3],
-            estimator=_MockTabICLRegressor(),
-            print_global=False,
-        )
-        sm_cf.set_training_values(xt, yt)
-        sm_cf.train()
-        self.assertEqual(sm_cf._cat_indices, (3,))
+    def test_categorical_features_without_design_space(self):
+        xt = np.array([[0.0, 1], [1.0, 3], [2.0, 3], [3.0, 1]])
+        for features in ([1], np.array([1])):
+            sm = trained(xt, xt[:, 0], categorical_features=features)
+            sm.predict_values(xt)
+            x = sm._models[0].X_predict
+            np.testing.assert_array_equal(np.asarray(x, dtype=float), xt)
+            if PANDAS_AVAILABLE:
+                self.assertEqual(list(x["x1"].cat.categories), [1, 3])
+        with self.assertRaises(ValueError):
+            trained(xt, xt[:, 0], categorical_features=[2])
 
-    def test_backend_auto_resolution_and_constructor_wiring(self):
-        xt = np.array([[0.0, 0.0], [1.0, 1.0], [2.0, 0.0], [0.0, 2.0]])
-        yt = np.array([[0.0], [1.0], [0.5], [0.8]])
-        ds = DesignSpace([FloatVariable(0.0, 2.0), CategoricalVariable(["a", "b"])])
-
-        # Default "auto" prefers BSD-3-Clause tabicl when available
+    def test_tabicl_construction(self):
+        module = types.SimpleNamespace(TabICLRegressor=MockTabICLRegressor)
         with (
+            mock.patch.dict(sys.modules, tabicl=module),
             mock.patch("smt.surrogate_models.pfn.TABICL_AVAILABLE", True),
-            mock.patch(
-                "smt.surrogate_models.pfn.TabICLRegressor", _MockTabICLRegressor
-            ),
         ):
-            sm = PFN(
-                backend="auto",
+            sm = trained(self.xt, self.yt, estimator=None)
+            model = sm._models[0]
+            self.assertEqual((model.device, model.random_state), (None, 42))
+
+            sm = trained(
+                self.xt,
+                self.yt,
+                estimator=None,
                 device="cpu",
-                checkpoint_path="/tmp/fake_ckpt.ckpt",
-                seed=123,
+                checkpoint_path="weights.ckpt",
+                seed=1,
                 estimator_kwargs={"n_estimators": 4},
-                print_global=False,
             )
-            sm.set_training_values(xt, yt)
-            sm.train()
-            self.assertEqual(sm._resolved_backend, "tabicl")
-            est = sm._models[0]
-            self.assertEqual(est.n_estimators, 4)
-            self.assertEqual(est.device, "cpu")
-            self.assertEqual(est.model_path, "/tmp/fake_ckpt.ckpt")
-            self.assertEqual(est.random_state, 123)
-            # Options remain unmutated after training
-            self.assertEqual(sm.options["backend"], "auto")
+            model = sm._models[0]
+            self.assertEqual(
+                (
+                    model.device,
+                    model.model_path,
+                    model.random_state,
+                    model.n_estimators,
+                ),
+                ("cpu", "weights.ckpt", 1, 4),
+            )
 
-        # TabPFN backend forwards categorical_features_indices from DesignSpace
-        with (
-            mock.patch("smt.surrogate_models.pfn.TABPFN_AVAILABLE", True),
-            mock.patch(
-                "smt.surrogate_models.pfn.TabPFNRegressor", _MockTabPFNRegressor
-            ),
-        ):
-            sm_tp = PFN(backend="tabpfn", design_space=ds, print_global=False)
-            sm_tp.set_training_values(xt, yt)
-            sm_tp.train()
-            self.assertEqual(sm_tp._models[0].categorical_features_indices, [1])
+        with mock.patch("smt.surrogate_models.pfn.TABICL_AVAILABLE", False):
+            with self.assertRaisesRegex(RuntimeError, "TabICL is not installed"):
+                trained(self.xt, self.yt, estimator=None)
 
-        # Clear RuntimeError when no backend is installed
-        with (
-            mock.patch("smt.surrogate_models.pfn.TABICL_AVAILABLE", False),
-            mock.patch("smt.surrogate_models.pfn.TABDPT_AVAILABLE", False),
-            mock.patch("smt.surrogate_models.pfn.MITRA_AVAILABLE", False),
-            mock.patch("smt.surrogate_models.pfn.TABPFN_AVAILABLE", False),
-        ):
-            sm_none = PFN(print_global=False)
-            sm_none.set_training_values(xt, yt)
-            with self.assertRaisesRegex(RuntimeError, "No PFN backend is installed"):
-                sm_none.train()
+    def test_import_is_lazy(self):
+        code = "import sys, smt.surrogate_models.pfn; print('tabicl' in sys.modules)"
+        out = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=True
+        )
+        self.assertEqual(out.stdout.strip(), "False")
 
-    def test_retraining_persistence_and_validation_errors(self):
-        xt = np.linspace(0.0, 3.0, 8).reshape(-1, 1)
-        yt = np.sin(xt)
-        xq = np.array([[0.5], [1.5], [2.5]])
-
-        sm = PFN(estimator=_MockTabICLRegressor(), print_global=False)
-        # Untrained calls raise RuntimeError
+    def test_invalid_uses(self):
+        sm = PFN(estimator=MockTabICLRegressor(), print_global=False)
         with self.assertRaises(RuntimeError):
-            sm.predict_quantiles(xq)
+            sm.predict_quantiles(self.xq)
         with self.assertRaises(RuntimeError):
-            sm.predict_ei(xq)
+            sm.predict_ei(self.xq)
 
-        sm.set_training_values(xt, yt)
-        sm.train()
-        y1 = sm.predict_values(xq)
-
-        # Sequential retraining with new observations updates predictions
-        xt2 = np.vstack([xt, [[1.5]]])
-        yt2 = np.vstack([yt, [[10.0]]])
-        sm.set_training_values(xt2, yt2)
-        sm.train()
-        y2 = sm.predict_values(xq)
-        self.assertGreater(float(y2[1, 0]), float(y1[1, 0]) + 1.0)
-
-        # Derivatives not supported
+        sm = trained(self.xt, self.yt)
+        for alphas in ([0.0, 0.5], [1.0], [np.nan], []):
+            with self.assertRaises(ValueError):
+                sm.predict_quantiles(self.xq, alphas)
+        for f_min in (np.nan, [0.0, 1.0]):
+            with self.assertRaises(ValueError):
+                sm.predict_ei(self.xq, f_min)
         with self.assertRaises(NotImplementedError):
-            sm.predict_derivatives(xq, 0)
+            sm.predict_derivatives(self.xq, 0)
+        with self.assertRaises(ValueError):
+            trained(self.xt, self.yt, n_quantiles=2)
 
-        # Invalid option / argument checks
-        with self.assertRaises(ValueError):
-            sm.predict_quantiles(xq, alphas=[0.0, 0.5])
-        with self.assertRaises(ValueError):
-            sm.predict_quantiles(xq, alphas=[0.5, 1.0])
-        with self.assertRaises(ValueError):
-            sm.predict_ei(xq, f_min=np.nan)
-        with self.assertRaises(ValueError):
-            sm.predict_ei(xq, f_min=[0.0, 1.0])
+        class MeanOnly(MockTabICLRegressor):
+            """Ignores output_type, like the default mode of TabLDMRegressor."""
 
-        sm_bad = PFN(backend="custom", print_global=False)
-        sm_bad.set_training_values(xt, yt)
-        with self.assertRaises(ValueError):
-            sm_bad.train()
+            def predict(self, X, output_type="mean", alphas=None):
+                return super().predict(X)
 
-        sm_bad_nq = PFN(
-            estimator=_MockTabICLRegressor(), n_quantiles=2, print_global=False
-        )
-        sm_bad_nq.set_training_values(xt, yt)
-        with self.assertRaises(ValueError):
-            sm_bad_nq.train()
+        sm = trained(self.xt, self.yt, estimator=MeanOnly())
+        with self.assertRaisesRegex(RuntimeError, "requested quantiles"):
+            sm.predict_ei(self.xq)
 
-        sm_point = PFN(estimator=_PointOnlyRegressor(), print_global=False)
-        sm_point.set_training_values(xt, yt)
-        sm_point.train()
-        with self.assertRaises(RuntimeError):
-            sm_point.predict_variances(xq)
+        sm = trained(self.xt, self.yt, estimator=PointRegressor())
+        self.assertEqual(sm.predict_values(self.xq).shape, (6, 1))
+        for predict in (sm.predict_variances, sm.predict_quantiles, sm.predict_ei):
+            with self.assertRaises(RuntimeError):
+                predict(self.xq)
 
-        # Pickle & save/load roundtrip
-        sm_pkl = pickle.loads(pickle.dumps(sm))
-        np.testing.assert_allclose(sm_pkl.predict_values(xq), y2, atol=1e-12)
-        np.testing.assert_allclose(
-            sm_pkl.predict_variances(xq), sm.predict_variances(xq), atol=1e-12
-        )
+    def test_retraining_and_persistence(self):
+        sm = trained(self.xt, self.yt, estimator=make_mock)
+        y1 = sm.predict_values(self.xq)
+        sm.set_training_values(self.xt, self.yt + 1.0)
+        sm.train()
+        y2 = sm.predict_values(self.xq)
+        np.testing.assert_allclose(y2, y1 + 1.0)
+
         with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "pfn_model.pkl")
+            path = os.path.join(tmpdir, "pfn")
             sm.save(path)
-            sm_loaded = PFN.load(path)
-            np.testing.assert_allclose(sm_loaded.predict_values(xq), y2, atol=1e-12)
+            loaded = PFN.load(path)
+        for sm2 in (loaded, pickle.loads(pickle.dumps(sm))):
+            np.testing.assert_array_equal(sm2.predict_values(self.xq), y2)
+            np.testing.assert_array_equal(
+                sm2.predict_ei(self.xq), sm.predict_ei(self.xq)
+            )
 
-    def test_ego_integration_continuous_and_mixed_space(self):
-        # 1. Continuous 1D EGO with PFN (exact non-Gaussian EI)
-        def fun_1d(x):
-            x = np.atleast_2d(x)
-            return ((x[:, 0] - 1.5) ** 2).reshape(-1, 1)
-
-        surr_cont = PFN(
-            xlimits=np.array([[0.0, 3.0]]),
-            estimator=_MockTabDPTRegressor(),
-            print_global=False,
-        )
-        ego_cont = EGO(
-            n_iter=3,
-            n_doe=5,
-            n_start=4,
-            criterion="EI",
-            surrogate=surr_cont,
-            seed=42,
-        )
-        x_opt, y_opt, _, x_data, y_data = ego_cont.optimize(fun=fun_1d)
-        self.assertEqual(x_data.shape, (8, 1))
-        self.assertEqual(y_data.shape, (8, 1))
-        self.assertTrue(np.isfinite(float(np.asarray(y_opt).ravel()[0])))
-        self.assertEqual(np.asarray(x_opt).size, 1)
-
-        # 2. Mixed-variable (continuous + ordinal + categorical) EGO with PFN
-        ds_mix = DesignSpace(
+    def test_ego_mixed(self):
+        ds = DesignSpace(
             [
                 FloatVariable(0.0, 4.0),
                 OrdinalVariable([0.5, 1.0, 2.0]),
-                CategoricalVariable(["matA", "matB", "matC"]),
+                CategoricalVariable(["A", "B", "C"]),
             ]
         )
 
-        def fun_mix(x):
-            x = np.atleast_2d(x)
-            cat_offset = np.where(x[:, 2] == 1, -1.0, np.where(x[:, 2] == 2, 0.5, 0.0))
-            return ((x[:, 0] - 2.0) ** 2 + 0.3 * x[:, 1] + cat_offset).reshape(-1, 1)
+        def fun(x):
+            offset = np.array([0.0, -1.0, 0.5])[x[:, 2].astype(int)]
+            return ((x[:, 0] - 2.0) ** 2 + 0.3 * x[:, 1] + offset).reshape(-1, 1)
 
-        surr_mix = PFN(
-            design_space=ds_mix,
-            estimator=_MockTabICLRegressor(),
-            print_global=False,
-        )
-        ego_mix = EGO(
+        ego = EGO(
             n_iter=2,
             n_doe=6,
             n_start=4,
             criterion="EI",
-            surrogate=surr_mix,
+            surrogate=PFN(
+                design_space=ds, estimator=MockTabICLRegressor(), print_global=False
+            ),
             seed=42,
         )
-        x_opt_m, y_opt_m, _, x_data_m, y_data_m = ego_mix.optimize(fun=fun_mix)
-        self.assertEqual(x_data_m.shape, (8, 3))
-        self.assertEqual(y_data_m.shape, (8, 1))
-        self.assertTrue(np.isfinite(float(np.asarray(y_opt_m).ravel()[0])))
-        self.assertEqual(np.asarray(x_opt_m).size, 3)
+        _, y_opt, _, x_data, y_data = ego.optimize(fun=fun)
+        self.assertEqual(x_data.shape, (8, 3))
+        self.assertEqual(y_opt, y_data.min())
 
-    @unittest.skipIf(not TABICL_AVAILABLE, "tabicl not installed")
-    def test_live_tabicl_smoke(self):
-        rng = np.random.default_rng(0)
-        xt = rng.uniform(0.0, 1.0, size=(20, 2))
-        yt = (np.sin(3.0 * xt[:, 0]) + xt[:, 1] ** 2).reshape(-1, 1)
-        xq = rng.uniform(0.0, 1.0, size=(5, 2))
+    @unittest.skipIf(not RUN_LIVE_TESTS, "tabicl not installed or RUN_SLOW_TESTS != 1")
+    def test_tabicl_continuous(self):
+        sm = trained(self.xt, self.yt, estimator=None)
+        model = sm._models[0]
+        y = np.sin(self.xq[:, :1]) + 0.5 * self.xq[:, 1:]
+        error = sm.predict_values(self.xq) - y
+        self.assertLess(np.sqrt(np.mean(error**2)), 0.5 * y.std())
+        native = model.predict(self.xq, output_type="variance")
+        np.testing.assert_allclose(
+            sm.predict_variances(self.xq)[:, 0], native, rtol=0.2
+        )
+        self.assertEqual(sm.predict_quantiles(self.xq).shape, (6, 3))
+        # Compared with the 999 quantiles predicted by the model
+        raw = model.predict(self.xq, output_type="raw_quantiles")
+        f_min = np.median(y)
+        np.testing.assert_allclose(
+            sm.predict_ei(self.xq, f_min)[:, 0],
+            np.maximum(f_min - raw, 0.0).mean(axis=1),
+            rtol=0.05,
+            atol=2e-3,
+        )
+        self.assertTrue(np.all(sm.predict_ei(self.xq, self.yt.min() - 1.0) > 0.0))
 
-        sm = PFN(backend="tabicl", print_global=False)
-        sm.set_training_values(xt, yt)
-        sm.train()
-        self.assertEqual(sm.predict_values(xq).shape, (5, 1))
-        self.assertEqual(sm.predict_variances(xq).shape, (5, 1))
-        self.assertEqual(sm.predict_quantiles(xq, alphas=[0.1, 0.5, 0.9]).shape, (5, 3))
-        self.assertEqual(sm.predict_ei(xq).shape, (5, 1))
+    @unittest.skipIf(not RUN_LIVE_TESTS, "tabicl not installed or RUN_SLOW_TESTS != 1")
+    def test_tabicl_mixed(self):
+        ds = DesignSpace(
+            [
+                FloatVariable(0.0, 5.0),
+                IntegerVariable(1, 4),
+                OrdinalVariable([0.1, 0.5, 2.0]),
+                CategoricalVariable(["steel", "aluminum", "titanium"]),
+            ],
+            seed=0,
+        )
+
+        def fun(x):
+            return 0.3 * (x[:, 0] - 2) ** 2 + np.array([3.0, 0, 1])[x[:, 3].astype(int)]
+
+        xt, _ = ds.sample_valid_x(40)
+        xq, _ = ds.sample_valid_x(20)
+        sm = trained(xt, fun(xt), estimator=None, design_space=ds)
+        y = sm.predict_values(xq)
+        self.assertLess(np.sqrt(np.mean((y[:, 0] - fun(xq)) ** 2)), 0.5 * fun(xq).std())
+        self.assertTrue(np.all(sm.predict_variances(xq) > 0.0))
+        self.assertTrue(np.all(sm.predict_ei(xq) > 0.0))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "pfn")
+            sm.save(path)
+            np.testing.assert_allclose(PFN.load(path).predict_values(xq), y, rtol=1e-5)
 
 
 if __name__ == "__main__":

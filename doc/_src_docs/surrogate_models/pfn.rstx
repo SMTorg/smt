@@ -1,90 +1,71 @@
 Prior-Data Fitted Networks (PFN)
 ================================
 
-``PFN`` wraps pretrained **Prior-Data Fitted Network** (PFN) / **Tabular Foundation Model** regressors as a native SMT ``SurrogateModel`` [1]_ [2]_. Instead of fitting kernel hyperparameters per dataset like Gaussian Processes, a frozen PFN approximates the Bayesian posterior predictive distribution :math:`p(y_* \mid \mathbf{x}_*, \mathcal{D})` in a single in-context forward pass.
+``PFN`` is a thin wrapper that adapts pretrained tabular foundation models to the surrogate models API of SMT.
+A Prior-Data Fitted Network [1]_ is a transformer trained beforehand on many regression datasets. It receives the training points as context and returns
+an approximate posterior predictive distribution, without fitting any hyperparameter to the data.
 
-Recent mixed-variable engineering benchmarks [6]_ show that pretrained tabular foundation surrogates are particularly effective on **ordinal + continuous** engineering design problems (e.g., gear tooth counts, plate gauges, catalog levels) and heavily penalized objectives, while Gaussian Processes (``KRG``, ``GPX``, ``GEKPLS``, ``MFCK``) remain preferable for high-precision smooth physics interpolation, analytical MDO derivatives, gradient-enhanced modeling, and multi-fidelity surrogates.
+``PFN`` handles continuous, integer, ordinal and categorical variables, and provides predictive variances, quantiles and an Expected Improvement usable by ``EGO``.
 
-Supported Open-Source / Open-Weights Backends
----------------------------------------------
+You will need to install the extra dependency with the command: ``pip install "smt[pfn]"``
 
-``PFN`` is vendor-neutral and keeps SMT's core installation lightweight (all PFN backends are optional extras). Under ``backend="auto"``, SMT prefers permissive OSI open-source / open-weights backends first:
+The built-in model is TabICLv2 [2]_, from the ``tabicl`` package. Its code and its weights are both released under the BSD-3-Clause license.
 
-.. list-table:: Supported PFN backends and licenses
-   :header-rows: 1
-   :widths: 15 20 25 20 20
+Another regressor can be passed with the ``estimator`` option, subject to its own license. It must provide ``fit(X, y)`` and ``predict(X)`` and, for variances, quantiles
+and Expected Improvement, either ``predict(X, output_type="quantiles", alphas=[...])`` like TabICL or ``predict(X, return_std=True)`` like scikit-learn.
 
-   * - Backend
-     - Optional install
-     - Code & weights license
-     - Native UQ output
-     - Notes
-   * - ``"tabicl"`` (default)
-     - ``pip install smt["pfn"]`` (``tabicl>=2.0``)
-     - **BSD-3-Clause** (code, training & weights)
-     - Mean, variance, arbitrary quantiles
-     - TabICLv2 (Inria SODA) [3]_; exact BSD match with SMT.
-   * - ``"tabdpt"``
-     - ``pip install smt["pfn-tabdpt"]`` (``tabdpt>=1.3``)
-     - **Apache-2.0** (inference code & weights)
-     - ``BarDistribution`` (``logits`` + ``borders``)
-     - TabDPT 1.3 (Layer 6 AI) [4]_; exact non-Gaussian histogram EI.
-   * - ``"mitra"``
-     - ``pip install smt["pfn-mitra"]`` (``mitra-finetune>=0.3``)
-     - **Apache-2.0** (code & weights)
-     - 1,000-bin distributional checkpoint
-     - Mitra-v2 (Amazon / AutoGluon) [5]_; pass local ``checkpoint_path``.
-   * - ``"tabpfn"``
-     - ``pip install smt["pfn-tabpfn"]`` (``tabpfn>=2.0``)
-     - Apache-2.0 code; **v2 weights** Prior Labs modified Apache-2.0; **v2.5/v3+ weights non-commercial**
-     - ``FullSupportBarDistribution`` & quantiles
-     - TabPFN (Prior Labs) [2]_; verify checkpoint license before commercial use.
-   * - ``"custom"``
-     - Pass ``estimator=...``
-     - User-controlled
-     - ``output_type``, ``predict_quantiles``, or ``return_std=True``
-     - Accepts any fitted/unfitted estimator instance or zero-arg factory.
+Variables and predictions
+-------------------------
 
-Key Capabilities
-----------------
+* Ordinal variables with numeric levels are passed as their physical values, other ordinal variables as level indices.
 
-- **Native mixed-variable DesignSpace routing**:
+* Categorical variables are passed as integer codes, in ``pandas`` categorical columns when ``pandas`` is installed.
 
-  - ``CategoricalVariable`` columns are automatically converted to unordered ``pandas.Categorical`` columns (when ``pandas`` is installed and ``categorical_encoding != "numeric"``) and their indices are forwarded via ``categorical_features_indices`` where supported, preventing artificial numerical ordering across nominal choices (e.g., material or cross-section types).
-  - ``OrdinalVariable`` columns with numeric levels (e.g., standard gauges ``[0.0625, 0.125, 0.25, 0.5]``) are projected to their nearest valid physical numeric level rather than raw integer indices, preserving order and physical spacing [6]_.
-  - ``FloatVariable`` and ``IntegerVariable`` remain numeric.
+* Inactive variables of hierarchical design spaces are imputed, but the model is not told which variables are inactive.
 
-- **Full non-Gaussian UQ & Bayesian Optimization**:
+* ``predict_quantiles(x, alphas)`` returns quantiles of the predictive distribution, which is not assumed to be Gaussian.
 
-  - ``predict_values(x)`` and ``predict_variances(x)`` plug directly into SMT workflows and ``EGO``.
-  - ``predict_quantiles(x, alphas=(0.1, 0.5, 0.9))`` exposes asymmetric / skewed prediction intervals.
-  - ``predict_ei(x, f_min=None)`` computes exact minimization Expected Improvement :math:`\mathbb{E}[\max(f_{\min} - Y(\mathbf{x}), 0)]` directly over histogram bars (``tabdpt``, ``tabpfn``) or piecewise-linear quantile curves (``tabicl``), and is automatically used by ``EGO(surrogate=PFN(...), criterion="EI")``.
+* ``predict_ei(x, f_min)`` integrates the improvement over the predicted quantiles. ``EGO`` uses it when ``criterion="EI"``.
 
-- **Multi-output & offline HPC support**:
+* With several outputs, one independent model is used per output.
 
-  - Automatically fits one estimator per output column for ``ny > 1``.
-  - Supports local checkpoints via ``checkpoint_path`` (avoiding Hugging Face downloads on air-gapped clusters) and ``save()`` / ``PFN.load()`` persistence.
+Limitations
+-----------
+
+* ``PFN`` does not implement derivatives. ``EGO`` therefore evaluates its criterion on a few batches of candidate points instead of using a gradient-based optimizer.
+
+* Each prediction call runs the whole network, so predict many points at once. On CPU, expect a slower optimization than with ``KRG``.
+  Passing ``estimator_kwargs={"kv_cache": True}`` speeds up repeated predictions of a few points, but uses more memory and makes saved files much larger.
+
+* On smooth and noise-free functions, Gaussian processes such as ``KRG`` can be much more accurate. Compare both on your problem.
+
+* Variances and Expected Improvement are computed from ``n_quantiles`` predicted quantiles, and are therefore approximate.
+
+* TabICLv2 encodes categorical columns as integers internally, and a level missing from the training data is encoded as unknown.
+
+* The weights are downloaded from Hugging Face on first use. For offline use, give an existing local file with ``checkpoint_path``.
+  A model written by ``save`` does not contain the weights: they must also be available when it is loaded.
+
+* Published evidence for engineering design is limited. A benchmark of TabPFN-v3 against Gaussian processes [3]_ reports an advantage of TabPFN-v3 on ordinal
+  engineering problems, while the comparison on categorical engineering problems is unresolved. TabICLv2 is not evaluated there, so these results do not apply to it.
 
 References
 ----------
 
-.. [1] S. Müller, N. Hollmann, S. P. Arango, J. Grabocka, and F. Hutter, Transformers Can Do Bayesian Inference, ICLR 2022; see also S. Müller et al., PFNs4BO: In-Context Learning for Bayesian Optimization, ICML 2023.
-.. [2] N. Hollmann, S. Müller, L. Purucker, et al., Accurate predictions on small data with a tabular foundation model (TabPFN), Nature 637 (2025) 319--326.
-.. [3] J. Qu, D. Holzmüller, G. Varoquaux, and M. Le Morvan, TabICL / TabICLv2: A Tabular Foundation Model for In-Context Learning on Large Data, Inria SODA (2025--2026), https://github.com/soda-inria/tabicl.
-.. [4] J. Ma et al., TabDPT: Scaling Tabular Foundation Models on Real Data, Layer 6 AI (2025), https://github.com/layer6ai-labs/TabDPT-inference.
-.. [5] X. Zhang et al., Mitra-v2: Mixed Synthetic Priors for Tabular Foundation Models, Amazon / AutoGluon (2026), arXiv:2609.04540.
-.. [6] C. Hatterer, R. T.-Y. Yu, and F. Ahmed, Order or Not: TabPFN in Mixed-Variable Bayesian Optimization for Engineering Design, arXiv:2612.37870 (2026).
+.. [1] Müller, S., Hollmann, N., Pineda Arango, S., Grabocka, J., and Hutter, F. (2022). Transformers Can Do Bayesian Inference. ICLR 2022. `arXiv:2112.10510 <https://arxiv.org/abs/2112.10510>`_
+
+.. [2] Qu, J., Holzmüller, D., Varoquaux, G., and Le Morvan, M. (2026). TabICLv2: A better, faster, scalable, and open tabular foundation model. `ICML 2026 <https://proceedings.mlr.press/v306/qu26a.html>`_, `arXiv:2602.11139 <https://arxiv.org/abs/2602.11139>`_
+
+.. [3] Hatterer, C., Yu, R. T.-Y., and Ahmed, F. (2026). Order or Not: TabPFN in Mixed-Variable Bayesian Optimization for Engineering Design. `arXiv:2612.37870 <https://arxiv.org/abs/2612.37870>`_
 
 Usage
 -----
-
-Mixed-variable surrogate modeling and non-Gaussian Expected Improvement
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. code-block:: python
 
   import numpy as np
 
+  from smt.applications import EGO
   from smt.design_space import (
       CategoricalVariable,
       DesignSpace,
@@ -100,40 +81,37 @@ Mixed-variable surrogate modeling and non-Gaussian Expected Improvement
           CategoricalVariable(["steel", "aluminum", "titanium"]),
       ]
   )
-  xt, _ = ds.sample_valid_x(25)
-  yt = (np.sin(xt[:, 0]) + 0.5 * xt[:, 1] - 0.8 * (xt[:, 2] == 1)).reshape(-1, 1)
 
-  # Default backend='auto' uses BSD-3-Clause TabICLv2 when installed (pip install smt["pfn"])
-  sm = PFN(backend="auto", design_space=ds, seed=42, print_global=False)
+
+  def fun(x):
+      # ordinal and categorical variables are given as level indices
+      return ((x[:, 0] - 2.0) ** 2 + 0.3 * x[:, 1] - (x[:, 2] == 1)).reshape(-1, 1)
+
+
+  xt, _ = ds.sample_valid_x(25)
+  yt = fun(xt)
+
+  sm = PFN(design_space=ds, print_global=False)
   sm.set_training_values(xt, yt)
   sm.train()
 
-  xq, _ = ds.sample_valid_x(10)
-  mean = sm.predict_values(xq)
-  var = sm.predict_variances(xq)
-  quantiles = sm.predict_quantiles(xq, alphas=[0.1, 0.5, 0.9])
-  ei = sm.predict_ei(xq)  # non-Gaussian EI relative to min(yt)
+  x, _ = ds.sample_valid_x(10)
+  y = sm.predict_values(x)
+  s2 = sm.predict_variances(x)
+  q = sm.predict_quantiles(x, alphas=[0.1, 0.5, 0.9])
+  ei = sm.predict_ei(x)
 
-Using ``PFN`` inside ``EGO``
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-.. code-block:: python
-
-  from smt.applications import EGO
-  from smt.surrogate_models import PFN
-
-  def obj(x):
-      x = np.atleast_2d(x)
-      return ((x[:, 0] - 2.0) ** 2 + 0.3 * x[:, 1] - (x[:, 2] == 1)).reshape(-1, 1)
-
+  # Bayesian optimization
   ego = EGO(
-      n_iter=15,
-      n_doe=12,
+      n_iter=5,
       criterion="EI",
-      surrogate=PFN(backend="tabicl", design_space=ds, print_global=False),
+      xdoe=xt,
+      ydoe=yt,
+      surrogate=PFN(design_space=ds, print_global=False),
+      n_start=5,
       seed=42,
   )
-  x_opt, y_opt, _, x_data, y_data = ego.optimize(fun=obj)
+  x_opt, y_opt, _, _, _ = ego.optimize(fun=fun)
 
 Options
 -------

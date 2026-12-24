@@ -646,8 +646,8 @@ Options
   *  -  surrogate
      -  <smt.surrogate_models.krg.KRG object at 0x00000274AE99E330>
      -  None
-     -  ['KRG', 'KPLS', 'KPLSK', 'GEKPLS', 'MGP', 'GPX', 'CoopCompKRG']
-     -  SMT kriging-based surrogate model used internaly
+     -  ['KRG', 'KPLS', 'KPLSK', 'GEKPLS', 'MGP', 'GPX', 'CoopCompKRG', 'PFN']
+     -  SMT kriging-based or probabilistic surrogate model used internally
   *  -  seed
      -  None
      -  None

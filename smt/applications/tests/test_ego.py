@@ -9,6 +9,9 @@ import unittest
 from multiprocessing import Pool
 
 import numpy as np
+from scipy.stats import norm
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import RBF
 
 from smt.applications import EGO
 from smt.applications.ego import Evaluator
@@ -23,6 +26,7 @@ from smt.surrogate_models import (
     GPX,
     KPLS,
     KRG,
+    PFN,
     CategoricalVariable,
     DesignSpace,
     FloatVariable,
@@ -31,6 +35,7 @@ from smt.surrogate_models import (
     OrdinalVariable,
 )
 from smt.surrogate_models.gpx import GPX_AVAILABLE
+from smt.surrogate_models.pfn import TABICL_AVAILABLE
 from smt.utils.sm_test_case import SMTestCase
 from sys import argv
 
@@ -1551,6 +1556,176 @@ class TestEGO(SMTestCase):
                     ],
                 )
         plt.show()
+
+
+class FakeTabICL:
+    """Fast regressor with the API and the single precision of TabICL"""
+
+    n_calls = 0
+
+    def _scale(self, X):
+        X = np.asarray(X).astype(np.float32)
+        return (X - self.x_min) / self.x_range
+
+    def fit(self, X, y):
+        X = np.asarray(X).astype(np.float32)
+        self.x_min, self.x_range = X.min(axis=0), np.ptp(X, axis=0) + 1e-6
+        self.gp = GaussianProcessRegressor(
+            RBF(0.2), alpha=1e-5, optimizer=None, normalize_y=True
+        ).fit(self._scale(X), y)
+        return self
+
+    def predict(self, X, output_type="mean", alphas=None):
+        FakeTabICL.n_calls += 1
+        mean, std = self.gp.predict(self._scale(X), return_std=True)
+        res = {"mean": mean, "variance": std**2}
+        if output_type == "quantiles":
+            res["quantiles"] = mean[:, None] + np.outer(std, norm.ppf(alphas))
+        return res[output_type].astype(np.float32)
+
+
+class TestEGOWithPFN(SMTestCase):
+    def setUp(self):
+        FakeTabICL.n_calls = 0
+
+    @staticmethod
+    def mixed_space():
+        return DesignSpace(
+            [
+                FloatVariable(-5, 5),
+                CategoricalVariable(["blue", "red", "green"]),
+                CategoricalVariable(["large", "small"]),
+                IntegerVariable(0, 2),
+            ]
+        )
+
+    @staticmethod
+    def ego(design_space, estimator=FakeTabICL, **kwargs):
+        surrogate = PFN(
+            design_space=design_space, estimator=estimator, print_global=False
+        )
+        return EGO(surrogate=surrogate, **{"n_doe": 5, "seed": 42, **kwargs})
+
+    def test_continuous(self):
+        for criterion in ["EI", "LCB", "SBO"]:
+            with self.subTest(criterion=criterion):
+                FakeTabICL.n_calls = 0
+                ego = self.ego(
+                    DesignSpace([[0.0, 25.0]]), n_iter=12, criterion=criterion
+                )
+                _, y_opt, _, x, y = ego.optimize(fun=TestEGO.function_test_1d)
+                self.assertEqual(x.shape, (17, 1))
+                self.assertLess(y_opt.item(), y[:5].min() - 0.1)
+                if criterion != "SBO":  # no exploration
+                    self.assertAlmostEqual(-15.1, y_opt.item(), delta=0.1)
+                # 4 batches, with at most 2 calls each, and 2 for the virtual point
+                self.assertLessEqual(FakeTabICL.n_calls, 12 * 10)
+
+    def test_seed(self):
+        def run(seed):
+            ego = self.ego(self.mixed_space(), n_iter=3, seed=seed)
+            return ego.optimize(fun=TestEGO.function_test_mixed_integer)[3]
+
+        np.testing.assert_array_equal(run(1), run(1))
+        np.testing.assert_array_equal(
+            run(np.random.default_rng(1)), run(np.random.default_rng(1))
+        )
+        self.assertFalse(np.array_equal(run(1), run(2)))
+        self.assertEqual(run(None).shape, (8, 4))
+
+    def test_mixed(self):
+        design_space = self.mixed_space()
+        ego = self.ego(design_space, n_iter=15)
+        _, y_opt, _, x, y = ego.optimize(fun=TestEGO.function_test_mixed_integer)
+        self.assertLess(y_opt.item(), y[:5].min())
+        self.assertAlmostEqual(-15, y_opt.item(), delta=1)
+        np.testing.assert_array_equal(x, design_space.correct_get_acting(x.copy())[0])
+        self.assertEqual(len(np.unique(x, axis=0)), len(x))
+
+    def test_hierarchical(self):
+        design_space = DesignSpace(
+            [
+                CategoricalVariable(["A", "B"]),
+                FloatVariable(0, 1),
+                IntegerVariable(0, 3),
+            ]
+        )
+        design_space.declare_decreed_var(decreed_var=1, meta_var=0, meta_value="B")
+
+        def fun(x, eval_is_acting):
+            y = 1 + x[:, 2] - 2 * eval_is_acting[:, 1] * x[:, 1]
+            return y.reshape(-1, 1)
+
+        _, y_opt, _, x, _ = self.ego(design_space, n_iter=10).optimize(fun=fun)
+        self.assertAlmostEqual(-1, y_opt.item(), delta=0.1)
+        np.testing.assert_array_equal(x, design_space.correct_get_acting(x.copy())[0])
+
+    def test_parallel(self):
+        def fun(x):
+            return TestEGO.function_test_mixed_integer(x).reshape(-1, 1)
+
+        for qEI in ["KB", "KBLB", "KBUB", "KBRand", "CLmin"]:
+            with self.subTest(qEI=qEI):
+                ego = self.ego(self.mixed_space(), n_iter=2, n_parallel=3, qEI=qEI)
+                x, y = ego.optimize(fun=fun)[3:]
+                self.assertEqual(len(np.unique(x, axis=0)), 11)
+                np.testing.assert_allclose(y, fun(x))
+
+    def test_all_points_evaluated(self):
+        # The internal optimization fails once the 6 possible points are evaluated
+        design_space = DesignSpace(
+            [CategoricalVariable(["a", "b", "c"]), IntegerVariable(0, 1)]
+        )
+        xdoe = np.array([[0, 0], [1, 1], [2, 0]])
+        ego = self.ego(design_space, xdoe=xdoe, n_iter=5)
+        _, y_opt, _, x, _ = ego.optimize(fun=lambda x: x[:, :1] - x[:, 1:])
+        self.assertEqual(len(x), 6)
+        self.assertEqual(len(np.unique(x, axis=0)), 6)
+        self.assertEqual(y_opt.item(), -1)
+
+    def test_flat_or_undefined_criterion(self):
+        ego = self.ego(DesignSpace([[0.0, 1.0]]), n_iter=1)
+        x, y = ego._setup_optimizer(lambda x: x)
+        ego.EI = lambda x, *args: np.zeros((len(x), 1))
+        x_new, success = ego._find_best_point(x, y)
+        self.assertTrue(success)
+        self.assertNotIn(x_new.item(), x)
+        ego.EI = lambda x, *args: np.full((len(x), 1), np.nan)
+        self.assertFalse(ego._find_best_point(x, y)[1])
+
+    def test_tunneling(self):
+        ego = self.ego(DesignSpace([[0.0, 25.0]]), n_iter=2, enable_tunneling=True)
+        x = ego.optimize(fun=TestEGO.function_test_1d)[3]
+        points = np.array([[1.0], [12.0], [20.0]])
+        ei, ei_x = ego.EI(points), ego.EI(x)
+        pena = np.maximum(ei - ei_x.T, 0) / (1e-9 + (points - x.T) ** 4)
+        expected = np.maximum(ei[:, 0] - pena.sum(axis=1), 0)
+        FakeTabICL.n_calls = 0
+        np.testing.assert_allclose(ego.EI(points, True, x)[:, 0], expected, rtol=1e-3)
+        self.assertEqual(FakeTabICL.n_calls, 1)
+
+    def test_is_ri_warning(self):
+        with self.assertWarnsRegex(UserWarning, "is_ri"):
+            self.ego(DesignSpace([[0.0, 25.0]]), n_iter=0, is_ri=True).optimize(
+                fun=TestEGO.function_test_1d
+            )
+
+    def test_kriging_keeps_gradient_search(self):
+        for design_space in [DesignSpace([[0.0, 25.0]]), self.mixed_space()]:
+            surrogate = KRG(design_space=design_space, print_global=False)
+            ego = EGO(n_iter=1, n_doe=5, n_start=2, surrogate=surrogate, seed=42)
+            ego._find_best_candidate = None  # fails if called
+            ego.optimize(fun=lambda x: x[:, :1])
+
+    @unittest.skipIf(
+        not TABICL_AVAILABLE or int(os.getenv("RUN_SLOW_TESTS", 0)) < 1,
+        "too slow or tabicl not installed",
+    )
+    def test_tabicl_mixed(self):
+        ego = self.ego(self.mixed_space(), estimator=None, n_doe=8, n_iter=8)
+        _, y_opt, _, _, y = ego.optimize(fun=TestEGO.function_test_mixed_integer)
+        self.assertLess(y_opt.item(), y[:8].min())
+        self.assertAlmostEqual(-15, y_opt.item(), delta=3)
 
 
 if __name__ == "__main__":
