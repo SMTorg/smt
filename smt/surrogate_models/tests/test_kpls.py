@@ -101,6 +101,32 @@ class TestKPLS(unittest.TestCase):
                 < 2
             )
 
+    def test_derivs_vs_finite_differences(self):
+        sampling = LHS(xlimits=np.array([[0.0, 1.0], [0.0, 1.0]]), seed=42)
+        xt = sampling(12)
+        yt = np.sin(4 * xt[:, [0]]) + xt[:, [1]] ** 2
+        x = np.array([[0.3, 0.4], [0.6, 0.7]])
+        h = 1e-5
+
+        for corr_str in ["pow_exp", "abs_exp", "squar_exp"]:
+            sm = KPLS(n_comp=2, corr=corr_str, print_global=False)
+            sm.set_training_values(xt, yt)
+            sm.train()
+
+            for kx in range(2):
+                with self.subTest(corr=corr_str, kx=kx):
+                    dx = h * np.eye(2)[kx]
+                    diff = sm.predict_values(x + dx) - sm.predict_values(x - dx)
+                    np.testing.assert_allclose(
+                        sm.predict_derivatives(x, kx), diff / (2 * h), rtol=1e-3
+                    )
+                    diff = sm.predict_variances(x + dx) - sm.predict_variances(x - dx)
+                    np.testing.assert_allclose(
+                        sm.predict_variance_derivatives(x, kx),
+                        diff / (2 * h),
+                        rtol=1e-3,
+                    )
+
     @unittest.skipIf(int(os.getenv("RUN_SLOW_TESTS", 0)) < 1, "too slow")
     def test_optim_kplsk(self):
         # Griewank function definition

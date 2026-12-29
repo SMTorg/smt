@@ -329,6 +329,8 @@ def componentwise_distance_PLS(
             D_corr = np.zeros(np.shape(D))
             der = np.ones(np.shape(D))
             for i, j in np.ndindex(D.shape):
+                if D[i][j] < 0:
+                    der[i][j] = -1
                 coef = 0
                 for ll in range(n_comp):
                     coef = coef + theta[ll] * np.abs(coeff_pls[j][ll]) ** power

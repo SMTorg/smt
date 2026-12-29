@@ -952,7 +952,7 @@ class MFK(KrgBased):
             df = np.zeros([n_eval, 1])
         elif self.options["poly"] == "linear":
             df = np.zeros((n_eval, self.nx + 1))
-            df[:, 1:] = 1
+            df[:, 1:] = np.eye(self.nx)[kx]
         else:
             raise ValueError(
                 "The derivative is only available for ordinary kriging or "
