@@ -19,6 +19,7 @@ except ImportError:
 
 from copy import deepcopy
 
+from smt.applications import MFKPLS, MFKPLSK
 from smt.applications.mfk import MFK, NestedLHS
 from smt.problems import Sphere, TensorProduct
 from smt.sampling_methods import LHS, FullFactorial
@@ -132,6 +133,38 @@ class TestMFK(SMTestCase):
 
         self.assert_error(e_error0, 0.0, 1e-1)
         self.assert_error(e_error1, 0.0, 1e-1)
+
+    def test_derivs_trend_vs_finite_differences(self):
+        def hf_function(x):
+            return 3 * x[:, [0]] - 2 * x[:, [1]] + 0.1 * np.sin(4 * x[:, [0]])
+
+        def lf_function(x):
+            return 0.5 * hf_function(x) + x[:, [0]]
+
+        xlimits = np.array([[0.0, 1.0], [0.0, 1.0]])
+        xt_c, xt_e = NestedLHS(nlevel=2, xlimits=xlimits, seed=0)(10)
+        x = np.array([[0.3, 0.4], [0.6, 0.7]])
+        h = 1e-4
+
+        for sm_class, kwargs in [
+            (MFK, {}),
+            (MFKPLS, {"n_comp": 2}),
+            (MFKPLSK, {"n_comp": 2}),
+        ]:
+            for poly in ["constant", "linear"]:
+                sm = sm_class(poly=poly, corr="squar_exp", print_global=False, **kwargs)
+                sm.set_training_values(xt_c, lf_function(xt_c), name=0)
+                sm.set_training_values(xt_e, hf_function(xt_e))
+                with Silence():
+                    sm.train()
+
+                for kx in range(2):
+                    with self.subTest(sm=sm.name, poly=poly, kx=kx):
+                        dx = h * np.eye(2)[kx]
+                        diff = sm.predict_values(x + dx) - sm.predict_values(x - dx)
+                        np.testing.assert_allclose(
+                            sm.predict_derivatives(x, kx), diff / (2 * h), atol=1e-2
+                        )
 
     @staticmethod
     def run_mfk_example():
