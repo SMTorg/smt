@@ -408,8 +408,9 @@ class LHS(ScaledSamplingMethod):
                 )
 
         H = np.zeros_like(sorted_arr)
+        rng = np.random.default_rng(seed=seed)
         for j in range(len(xlimits)):
-            order = np.random.default_rng(seed=seed).permutation(len(sorted_arr))
+            order = rng.permutation(len(sorted_arr))
             H[:, j] = sorted_arr[order, j]
 
         x_new = np.concatenate((x, H), axis=0)
