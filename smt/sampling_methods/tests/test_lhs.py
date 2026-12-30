@@ -141,6 +141,19 @@ class Test(unittest.TestCase):
         print(x_new6)
         np.testing.assert_array_equal(x_new5, x_new6)
 
+    def test_expand_lhs_seed_shuffles_each_dimension(self):
+        xlimits = np.array([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]])
+        sampling = LHS(xlimits=xlimits, criterion="ese", seed=0)
+        x = sampling(10)
+
+        added = sampling.expand_lhs(x, 30, seed=41)[10:]
+
+        # Each dimension must be shuffled on its own; with a single shared
+        # permutation every column of the added points has the same ranking.
+        ranks = np.argsort(np.argsort(added, axis=0), axis=0)
+        self.assertFalse(np.array_equal(ranks[:, 0], ranks[:, 1]))
+        self.assertFalse(np.array_equal(ranks[:, 0], ranks[:, 2]))
+
 
 if __name__ == "__main__":
     unittest.main()
