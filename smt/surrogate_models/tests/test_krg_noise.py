@@ -37,6 +37,40 @@ class Test(SMTestCase):
         t_error = np.linalg.norm(y - yt) / np.linalg.norm(yt)
         self.assert_error(t_error, 0.0, 1e-2)
 
+    def test_het_noise_output_shapes(self):
+        xt = np.array([0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 1.0, 2.0, 3.0, 4.0])
+        y1 = np.tile([0.0, 1.0, 1.5, 1.1, 1.0], 2)
+        y2 = np.tile([2.0, -1.0, 0.5, 3.0, 1.0], 2)
+        x = np.array([[0.5], [2.5]])
+
+        def train(yt):
+            sm = KRG(
+                theta0=[1.0],
+                hyper_opt="NoOp",
+                eval_noise=True,
+                use_het_noise=True,
+                print_global=False,
+            )
+            sm.set_training_values(xt, yt)
+            sm.train()
+            return sm
+
+        sm1 = train(y1)
+        self.assertEqual(sm1.predict_values(x).shape, (2, 1))
+        self.assertEqual(sm1.predict_derivatives(x, 0).shape, (2, 1))
+        self.assertEqual(sm1.predict_variances(x).shape, (2, 1))
+
+        sm2 = train(y2)
+        sm12 = train(np.column_stack((y1, y2)))
+        np.testing.assert_allclose(
+            sm12.predict_values(x),
+            np.hstack((sm1.predict_values(x), sm2.predict_values(x))),
+        )
+        np.testing.assert_allclose(
+            sm12.predict_derivatives(x, 0),
+            np.hstack((sm1.predict_derivatives(x, 0), sm2.predict_derivatives(x, 0))),
+        )
+
     def test_predict_variance(self):
         # defining the training data
         xt = np.array([0.0, 1.0, 2.0, 2.5, 4.0])

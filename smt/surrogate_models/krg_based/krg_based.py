@@ -577,9 +577,12 @@ class KrgBased(SurrogateModel):
             self.nt = self.X_norma.shape[0]
 
             # computing the mean of the output per unique design variable (see Binois et al., 2018)
-            y_norma_unique = []
-            for i in range(self.nt):
-                y_norma_unique.append(np.mean(self.y_norma[index_unique == i]))
+            y_norma_unique = np.array(
+                [
+                    np.mean(self.y_norma[index_unique == i], axis=0)
+                    for i in range(self.nt)
+                ]
+            )
             # pointwise sensible estimates of the noise variances (see Ankenman et al., 2010)
             self.optimal_noise = self._noise0 * np.ones(self.nt)
             for i in range(self.nt):
